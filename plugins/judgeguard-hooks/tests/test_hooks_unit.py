@@ -52,5 +52,60 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.github_issue, 42)
 
 
+class TestState(unittest.TestCase):
+    def test_init_storage_creates_wal_db_and_tables(self):
+        import sqlite3
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NvmeStore(Path(tmp) / "jg")
+            store.init_storage()
+            db_path = Path(tmp) / "jg" / "judgeguard_hooks.db"
+            self.assertTrue(db_path.exists())
+            conn = sqlite3.connect(db_path)
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            conn.close()
+            self.assertEqual(mode.lower(), "wal")
+            self.assertTrue({"verdicts", "audit_log", "turns"}.issubset(tables))
+
+    def test_concurrent_state_and_missing_cwd_fallback(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from lib.state import NvmeStore, resolve_cwd
+
+        self.assertEqual(resolve_cwd({"workspacePaths": ["/tmp/ws1"]}), Path("/tmp/ws1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NvmeStore(Path(tmp) / "jg")
+            store.init_storage()
+
+            def worker(idx: int):
+                store.append_event("conv-1", {"idx": idx, "tool": "read_file", "target": f"f{idx}.py", "status": "ok"})
+                st = store.load_session("conv-1")
+                st["turn_tool_calls"] = idx
+                store.save_session("conv-1", st)
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(worker, range(12)))
+
+            trace = store.recent_workflow_trace("conv-1", limit=8)
+            self.assertEqual(len(trace), 8)
+            loaded = store.load_session("conv-1")
+            self.assertIsInstance(loaded["touched_files"], list)
+
+    def test_github_queue_drain_and_record_turn(self):
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = NvmeStore(Path(tmp) / "jg")
+            store.init_storage()
+            store.queue_github_sync({"repo": "/tmp/r", "branch": "feat/x", "sha": "abc1234"})
+            store.queue_github_sync({"repo": "/tmp/r", "branch": "feat/y", "sha": "def5678"})
+            drained = store.drain_github_sync()
+            self.assertEqual(len(drained), 2)
+            self.assertEqual(drained[0]["sha"], "abc1234")
+            self.assertEqual(store.drain_github_sync(), [])
+            store.record_turn("conv-1", "hash123", "committed_pushed", "abc1234")
+
+
 if __name__ == "__main__":
     unittest.main()
