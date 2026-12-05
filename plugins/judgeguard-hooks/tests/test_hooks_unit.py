@@ -544,5 +544,226 @@ class TestLogger(unittest.TestCase):
             self.assertIn("🛑", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
 
 
+class TestGitHubSync(unittest.TestCase):
+    def _git(self, cwd: Path, *args: str) -> str:
+        import subprocess
+
+        res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
+        return res.stdout.strip()
+
+    def _init_repo_with_remote(self, root: Path, branch: str = "feat/hooks") -> tuple[Path, Path]:
+        import subprocess
+
+        bare = root / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        repo = root / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-b", branch)
+        self._git(repo, "config", "user.name", "JudgeGuard Test")
+        self._git(repo, "config", "user.email", "jg@example.com")
+        (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (repo / "dirty_preexisting.txt").write_text("v1\n", encoding="utf-8")
+        (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+        self._git(repo, "add", "README.md", "dirty_preexisting.txt", "WORK_LOG.md")
+        self._git(repo, "commit", "-m", "init")
+        self._git(repo, "remote", "add", "origin", str(bare))
+        self._git(repo, "push", "-u", "origin", branch)
+        return repo, bare
+
+    def test_stop_short_circuits_non_normal_and_continuation(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = self._init_repo_with_remote(root)
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+            before_sha = self._git(repo, "rev-parse", "HEAD")
+
+            with patch.object(judge, "evaluate_stop") as ev:
+                r_cancel = handle_stop(
+                    {"conversationId": "s1", "cwd": str(repo), "terminationReason": "USER_CANCELED", "continuationActive": False, "lastUserInput": "Do work"},
+                    cfg,
+                    store,
+                    judge,
+                )
+                r_cont = handle_stop(
+                    {"conversationId": "s1", "cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Do work"},
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(r_cancel, {})
+                self.assertEqual(r_cont, {})
+                ev.assert_not_called()
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_sha)
+
+    def test_stop_coherence_failure_blocks_commit_and_continues(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = self._init_repo_with_remote(root)
+            (repo / "feature.py").write_text("print(1)\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("s2")
+            st["touched_files"] = ["feature.py"]
+            store.save_session("s2", st)
+            judge = HybridLLMJudge(cfg)
+            before_sha = self._git(repo, "rev-parse", "HEAD")
+
+            with patch.object(judge, "evaluate_stop", return_value={"ok": False, "why": "Tests were not executed", "backend": "cloud", "authoritative": True}):
+                res = handle_stop(
+                    {"conversationId": "s2", "cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Add feature.py and run tests"},
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {"decision": "continue", "reason": "[JudgeGuard Stop] Tests were not executed"})
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_sha)
+
+    def test_stop_clean_diff_and_preexisting_dirty_ignored(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, bare = self._init_repo_with_remote(root, branch="feat/hooks")
+            (repo / "dirty_preexisting.txt").write_text("v2 dirty wip\n", encoding="utf-8")
+            (repo / "wip_untracked.txt").write_text("keep untracked\n", encoding="utf-8")
+            (repo / "feature.py").write_text("def ok(): return True\n", encoding="utf-8")
+
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("s3")
+            st["touched_files"] = ["feature.py"]
+            store.save_session("s3", st)
+            judge = HybridLLMJudge(cfg)
+
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}):
+                res = handle_stop(
+                    {"conversationId": "s3", "cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Implement feature.py cleanly"},
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {})
+            committed_files = self._git(repo, "show", "--name-only", "--pretty=format:", "HEAD").splitlines()
+            self.assertIn("feature.py", committed_files)
+            self.assertNotIn("dirty_preexisting.txt", committed_files)
+            self.assertNotIn("wip_untracked.txt", committed_files)
+            self.assertEqual(self._git(bare, "rev-parse", "refs/heads/feat/hooks"), self._git(repo, "rev-parse", "HEAD"))
+            self.assertIn("✅ Completed", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+
+            st2 = store.load_session("s3-clean")
+            st2["touched_files"] = ["README.md"]
+            store.save_session("s3-clean", st2)
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}):
+                res_clean = handle_stop(
+                    {"conversationId": "s3-clean", "cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Inspect README"},
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res_clean, {})
+
+    def test_stop_default_branch_queues_sync_and_replays_on_session_start(self):
+        from unittest.mock import patch
+        from lib.gate import handle_session_start
+        from lib.github_sync import handle_stop, replay_pending_sync
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, bare = self._init_repo_with_remote(root, branch="master")
+            remote_before = self._git(bare, "rev-parse", "refs/heads/master")
+            (repo / "m_change.py").write_text("x = 1\n", encoding="utf-8")
+
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("s4")
+            st["touched_files"] = ["m_change.py"]
+            store.save_session("s4", st)
+            judge = HybridLLMJudge(cfg)
+
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}):
+                handle_stop(
+                    {"conversationId": "s4", "cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Update module"},
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            local_sha = self._git(repo, "rev-parse", "HEAD")
+            self.assertIn("m_change.py", self._git(repo, "show", "--name-only", "--pretty=format:", "HEAD").splitlines())
+            self.assertEqual(self._git(bare, "rev-parse", "refs/heads/master"), remote_before)
+            self.assertTrue(store.sync_queue_path.is_file() and local_sha in store.sync_queue_path.read_text(encoding="utf-8"))
+            self.assertEqual(replay_pending_sync(cfg, store), 0)
+
+            (repo / ".judgeguard.json").write_text(json.dumps({"allow_push_default_branch": True}), encoding="utf-8")
+            cfg_allow = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            with patch.object(judge, "warm_ollama", return_value=True):
+                handle_session_start({"conversationId": "s4-next", "cwd": str(repo)}, cfg_allow, store, judge)
+            self.assertEqual(self._git(bare, "rev-parse", "refs/heads/master"), local_sha)
+
+    def test_stop_non_git_workspace_graceful(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nongit = root / "plain_dir"
+            nongit.mkdir()
+            (nongit / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            cfg = load_config(cwd=nongit, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}):
+                res = handle_stop(
+                    {"conversationId": "s5", "cwd": str(nongit), "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Write notes"},
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {})
+            self.assertIn("✅ Completed", (nongit / "WORK_LOG.md").read_text(encoding="utf-8"))
+
+    def test_per_tool_commit_mode_opt_in(self):
+        from lib.github_sync import maybe_commit_per_tool
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = self._init_repo_with_remote(root, branch="feat/pertool")
+            (repo / "step1.py").write_text("a = 1\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_COMMIT_MODE": "per_tool"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("s6")
+            st["touched_files"] = ["step1.py"]
+            st["active_topic_prompt"] = "Add step1.py"
+            result = maybe_commit_per_tool(repo, st, cfg, store)
+            self.assertIsNotNone(result)
+            self.assertIn(result["status"], {"committed_pushed", "committed_queued"})
+
+
 if __name__ == "__main__":
     unittest.main()

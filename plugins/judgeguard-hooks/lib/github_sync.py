@@ -1,0 +1,323 @@
+"""Stop-hook turn coherence verification, turn-scoped Git commit, and offline-safe GitHub sync."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Any
+
+from lib.config import JudgeConfig, load_config
+from lib.gate import _git_branch, _prompt_hash, tail_transcript
+from lib.llm_judge import HybridLLMJudge, build_judge_payload
+from lib.logger import append_worklog_entry
+from lib.state import NvmeStore, resolve_cwd
+
+
+def build_commit_message(user_prompt: str, files: list[str]) -> str:
+    """Create a deterministic zero-LLM-token commit message from the turn prompt and files."""
+    summary = " ".join((user_prompt or "").split())[:68] or "checkpoint turn changes"
+    count = len(files)
+    suffix = f"[{count} file{'s' if count != 1 else ''}]"
+    return f"checkpoint(judgeguard): {summary} {suffix}"
+
+
+def _run_git(cwd: Path, *args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _repo_toplevel(cwd: Path) -> Path | None:
+    if not cwd.is_dir():
+        return None
+    res = _run_git(cwd, "rev-parse", "--show-toplevel", timeout=2.0)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    return Path(res.stdout.strip()).resolve()
+
+
+def _submodule_paths(repo_root: Path) -> set[str]:
+    res = _run_git(repo_root, "ls-files", "--stage", timeout=2.0)
+    if res.returncode != 0:
+        return set()
+    subs: set[str] = set()
+    for line in res.stdout.splitlines():
+        if line.startswith("160000 "):
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                subs.add(parts[1].strip())
+    return subs
+
+
+def _dirty_porcelain_paths(repo_root: Path) -> set[str]:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True,
+        timeout=3.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        return set()
+    tokens = res.stdout.split(b"\0")
+    dirty: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        item = tokens[idx]
+        idx += 1
+        if len(item) < 4:
+            continue
+        status_xy = item[:2].decode("ascii", errors="ignore")
+        rel_path = item[3:].decode("utf-8", errors="ignore").rstrip("/")
+        if rel_path:
+            dirty.add(rel_path)
+        if status_xy[0] in ("R", "C") and idx < len(tokens):
+            orig = tokens[idx].decode("utf-8", errors="ignore").rstrip("/")
+            if orig:
+                dirty.add(orig)
+            idx += 1
+    return dirty
+
+
+def _normalize_to_repo(cwd: Path, repo_root: Path, paths: list[str]) -> list[str]:
+    base = cwd.resolve()
+    normalized: list[str] = []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        abs_p = (base / p).resolve() if not p.is_absolute() else p.resolve()
+        try:
+            rel = abs_p.relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
+        if rel not in normalized:
+            normalized.append(rel)
+    return normalized
+
+
+def _has_origin_remote(repo_root: Path) -> bool:
+    return _run_git(repo_root, "remote", "get-url", "origin", timeout=2.0).returncode == 0
+
+
+def _push_branch(repo_root: Path, branch: str) -> bool:
+    if not _has_origin_remote(repo_root):
+        return False
+    res = _run_git(repo_root, "push", "-u", "origin", branch, timeout=15.0)
+    return res.returncode == 0
+
+
+def _post_gh_issue_comment(repo_root: Path, issue_num: int, sha: str, msg: str) -> bool:
+    if not shutil.which("gh"):
+        return False
+    body = f"[JudgeGuard] Verified commit `{sha[:7]}`: {msg}"
+    try:
+        res = subprocess.run(
+            ["gh", "issue", "comment", str(issue_num), "--body", body],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sync_turn_to_git(
+    cwd: Path,
+    session: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+    include_worklog: bool = False,
+) -> dict[str, Any]:
+    """Stage strictly turn-touched files, commit deterministically, and push or queue to NVMe."""
+    if cfg.auto_commit == "off":
+        return {"status": "skipped_optin", "sha": None}
+
+    opted_in = cfg.auto_commit == "all" or (cwd / ".judgeguard.json").is_file() or (cwd / "WORK_LOG.md").is_file()
+    if not opted_in:
+        return {"status": "skipped_optin", "sha": None}
+
+    repo_root = _repo_toplevel(cwd)
+    if repo_root is None:
+        return {"status": "not_git", "sha": None}
+
+    raw_candidates = list(session.get("touched_files") or [])
+    if include_worklog and (cwd / "WORK_LOG.md").is_file():
+        raw_candidates.append(str(cwd / "WORK_LOG.md"))
+    candidates = _normalize_to_repo(cwd, repo_root, raw_candidates)
+    if not candidates:
+        return {"status": "skipped_clean", "sha": None}
+
+    dirty = _dirty_porcelain_paths(repo_root)
+    submodules = _submodule_paths(repo_root)
+    stage_files = [
+        p
+        for p in candidates
+        if p in dirty and p not in submodules and not (repo_root / p).is_dir() and (repo_root / p).exists()
+    ]
+    if not stage_files:
+        return {"status": "skipped_clean", "sha": None}
+
+    add_res = _run_git(repo_root, "add", "--", *stage_files, timeout=5.0)
+    if add_res.returncode != 0:
+        return {"status": "skipped_clean", "sha": None}
+
+    if _run_git(repo_root, "diff", "--cached", "--quiet", timeout=3.0).returncode == 0:
+        return {"status": "skipped_clean", "sha": None}
+
+    prompt_text = str(session.get("active_topic_prompt") or "")
+    commit_msg = build_commit_message(prompt_text, stage_files)
+    commit_res = _run_git(repo_root, "commit", "-m", commit_msg, timeout=10.0)
+    if commit_res.returncode != 0:
+        return {"status": "skipped_clean", "sha": None}
+
+    sha = _run_git(repo_root, "rev-parse", "HEAD", timeout=2.0).stdout.strip() or None
+    branch = _git_branch(repo_root)
+    can_push = bool(branch and (branch not in {"master", "main"} or cfg.allow_push_default_branch))
+
+    pushed = False
+    if can_push and branch:
+        pushed = _push_branch(repo_root, branch)
+
+    if pushed and cfg.github_issue and sha:
+        _post_gh_issue_comment(repo_root, cfg.github_issue, sha, commit_msg)
+
+    if pushed:
+        return {"status": "committed_pushed", "sha": sha}
+
+    store.queue_github_sync(
+        {
+            "repo": str(repo_root),
+            "branch": branch or "",
+            "sha": sha or "",
+            "summary": commit_msg,
+            "github_issue": cfg.github_issue,
+            "ts": round(time.time(), 3),
+        }
+    )
+    return {"status": "committed_queued", "sha": sha}
+
+
+def maybe_commit_per_tool(
+    cwd: Path,
+    session: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+) -> dict[str, Any] | None:
+    """Optionally create per-tool commits when JG_COMMIT_MODE=per_tool is enabled."""
+    if cfg.commit_mode != "per_tool":
+        return None
+    res = sync_turn_to_git(cwd, session, cfg, store, include_worklog=False)
+    if res.get("status") in {"committed_pushed", "committed_queued"}:
+        session["touched_files"] = []
+        if session.get("conversation_id"):
+            store.save_session(str(session["conversation_id"]), session)
+    return res
+
+
+def replay_pending_sync(cfg: JudgeConfig, store: NvmeStore) -> int:
+    """Attempt to push queued offline/deferred commits when online and permitted by branch config."""
+    items = store.drain_github_sync()
+    if not items:
+        return 0
+
+    synced = 0
+    remaining: list[dict[str, Any]] = []
+    for item in items:
+        repo_raw = item.get("repo")
+        branch = str(item.get("branch") or "")
+        if not repo_raw or not branch:
+            continue
+        repo_path = Path(str(repo_raw))
+        if not repo_path.is_dir():
+            continue
+
+        repo_cfg = load_config(cwd=repo_path, env={**os.environ, "JG_NVME_DIR": str(cfg.nvme_dir)})
+        allowed = branch not in {"master", "main"} or cfg.allow_push_default_branch or repo_cfg.allow_push_default_branch
+        if allowed and _push_branch(repo_path, branch):
+            issue_num = item.get("github_issue") or repo_cfg.github_issue
+            if issue_num and item.get("sha"):
+                _post_gh_issue_comment(repo_path, int(issue_num), str(item["sha"]), str(item.get("summary", "")))
+            synced += 1
+        else:
+            remaining.append(item)
+
+    for pending in remaining:
+        store.queue_github_sync(pending)
+    return synced
+
+
+def handle_stop(
+    payload: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+    judge: HybridLLMJudge,
+) -> dict[str, Any]:
+    """Audit final turn coherence BEFORE updating WORK_LOG, committing turn files, and syncing."""
+    conv_id = str(payload.get("conversationId") or "default")
+    prompt = str(payload.get("lastUserInput") or "")
+    cwd = resolve_cwd(payload)
+    session = store.load_session(conv_id)
+    if prompt and not session.get("active_topic_prompt"):
+        session["active_topic_prompt"] = prompt[:400]
+    p_hash = _prompt_hash(prompt)
+    if not session.get("last_prompt_hash"):
+        session["last_prompt_hash"] = p_hash
+
+    term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+    worklog_path = cwd / "WORK_LOG.md"
+    wl_enabled = worklog_path.is_file() or (cwd / ".judgeguard.json").is_file() or cfg.auto_commit == "all"
+
+    if term_reason != "NO_TOOL_CALL":
+        if term_reason == "ERROR" and wl_enabled:
+            append_worklog_entry(worklog_path, f"🛑 Stopped ({term_reason}): {str(payload.get('error') or '')[:100]}")
+        store.record_turn(conv_id, p_hash, term_reason, None)
+        return {}
+
+    if bool(payload.get("continuationActive")) or int(session.get("continuation_count") or 0) >= 1:
+        store.record_turn(conv_id, p_hash, "STOP_AFTER_CONTINUE", None)
+        return {}
+
+    trace = store.recent_workflow_trace(conv_id, limit=10)
+    final_output = tail_transcript(payload.get("transcriptPath"), max_chars=2000)
+    verdict = judge.evaluate_stop(
+        build_judge_payload(
+            prompt,
+            trace,
+            {"cwd": str(cwd), "git_branch": _git_branch(cwd)},
+            {"tool": "stop", "final_output": final_output},
+        )
+    )
+    store.record_verdict(
+        conv_id,
+        "Stop",
+        "ALLOW" if verdict.get("ok") else "DENY",
+        str(verdict.get("why", "")),
+        str(verdict.get("backend", "")),
+    )
+
+    if not verdict.get("ok"):
+        session["continuation_count"] = int(session.get("continuation_count") or 0) + 1
+        store.save_session(conv_id, session)
+        why = str(verdict.get("why") or "Turn incomplete or unverified.")
+        return {"decision": "continue", "reason": f"[JudgeGuard Stop] {why}"}
+
+    wrote_worklog = False
+    if wl_enabled:
+        summary = " ".join((prompt or "").split())[:90] or "Agent Turn"
+        append_worklog_entry(worklog_path, f"✅ Completed {summary}")
+        wrote_worklog = True
+
+    sync_res = sync_turn_to_git(cwd, session, cfg, store, include_worklog=wrote_worklog)
+    if sync_res.get("status") in {"committed_pushed", "committed_queued"}:
+        session["touched_files"] = []
+        store.save_session(conv_id, session)
+    store.record_turn(conv_id, p_hash, str(sync_res.get("status", "ok")), sync_res.get("sha"))
+    return {}
