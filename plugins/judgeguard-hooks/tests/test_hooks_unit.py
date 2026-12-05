@@ -107,5 +107,135 @@ class TestState(unittest.TestCase):
             store.record_turn("conv-1", "hash123", "committed_pushed", "abc1234")
 
 
+class TestLLMJudge(unittest.TestCase):
+    def test_proxy_bypass_used_only_for_localhost(self):
+        import os
+        import threading
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, _build_opener, build_judge_payload
+
+        received = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                received.append(self.path)
+                body = json.dumps({"response": '{"ok":1}'}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = load_config(
+                    cwd=tmp,
+                    env={
+                        "JG_NVME_DIR": tmp,
+                        "JG_OLLAMA_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+                    },
+                )
+                judge = HybridLLMJudge(cfg)
+                with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:46161", "HTTPS_PROXY": "http://127.0.0.1:46161"}):
+                    res = judge.evaluate_step(build_judge_payload("Check service", [], {}, {"tool": "run_command", "summary": "ls"}))
+                self.assertTrue(res["ok"])
+                self.assertEqual(received, ["/api/generate"])
+                ext_opener = _build_opener("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+                proxy_handlers = [h for h in ext_opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+                self.assertTrue(proxy_handlers and proxy_handlers[0].proxies != {})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pretool_local_pass_skips_cloud(self):
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_API_KEYS": "k1"})
+            judge = HybridLLMJudge(cfg)
+            calls = []
+
+            def fake_post(url: str, body: dict, headers: dict, timeout: float):
+                calls.append(url)
+                return 200, {"response": '{"ok":1}'}
+
+            with patch.object(judge, "_post_json", side_effect=fake_post):
+                res = judge.evaluate_step(build_judge_payload("Inspect config", [], {}, {"tool": "read_file", "summary": "config.py"}))
+            self.assertEqual(len(calls), 1)
+            self.assertIn("11434", calls[0])
+            self.assertEqual(res, {"ok": True, "why": "", "backend": "ollama", "authoritative": True})
+
+    def test_malformed_ollama_escalates_to_cloud(self):
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload, parse_judge_json
+
+        valid, ok_flag, _ = parse_judge_json('```json\n{"ok":')
+        self.assertFalse(valid)
+        self.assertFalse(ok_flag)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_API_KEYS": "bad_k;good_k"})
+            judge = HybridLLMJudge(cfg)
+            calls = []
+
+            def fake_post(url: str, body: dict, headers: dict, timeout: float):
+                calls.append((url, headers.get("Authorization", "")))
+                if "11434" in url:
+                    return 200, {"response": '```json\n{"ok":'}
+                if headers.get("Authorization") == "Bearer bad_k":
+                    return 429, {"error": "quota"}
+                return 200, {"choices": [{"message": {"content": '{"ok":0,"why":"Target path missing"}'}}]}
+
+            with patch.object(judge, "_post_json", side_effect=fake_post):
+                res = judge.evaluate_step(build_judge_payload("Edit auth", [], {}, {"tool": "edit_file", "summary": "ghost.py"}))
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(res, {"ok": False, "why": "Target path missing", "backend": "cloud", "authoritative": True})
+
+    def test_both_unreachable_fails_closed_by_default(self):
+        import urllib.error
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_deny = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_API_KEYS": "k1", "JG_OFFLINE_POLICY": "deny"})
+            cfg_warn = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_API_KEYS": "k1", "JG_OFFLINE_POLICY": "warn"})
+            for cfg, expected_ok in ((cfg_deny, False), (cfg_warn, True)):
+                judge = HybridLLMJudge(cfg)
+                with patch.object(judge, "_post_json", side_effect=urllib.error.URLError("down")):
+                    res = judge.evaluate_step(build_judge_payload("Run test", [], {}, {"tool": "run_command", "summary": "pytest"}))
+                self.assertEqual(res["ok"], expected_ok)
+                self.assertFalse(res["authoritative"])
+
+    def test_sudo_command_passes_reality_check(self):
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_API_KEYS": "k1"})
+            judge = HybridLLMJudge(cfg)
+            captured = {}
+
+            def fake_post(url: str, body: dict, headers: dict, timeout: float):
+                captured.update(body)
+                return 200, {"response": '{"ok":1}'}
+
+            with patch.object(judge, "_post_json", side_effect=fake_post):
+                res = judge.evaluate_step(build_judge_payload("Restart ollama service", [], {}, {"tool": "run_command", "summary": "sudo systemctl restart ollama"}))
+            self.assertTrue(res["ok"])
+            self.assertIn("NO security or permission restrictions", captured["system"])
+            self.assertIn("sudo and system commands are explicitly allowed", captured["system"])
+
+
 if __name__ == "__main__":
     unittest.main()
