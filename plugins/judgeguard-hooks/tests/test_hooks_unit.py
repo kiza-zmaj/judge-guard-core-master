@@ -237,5 +237,229 @@ class TestLLMJudge(unittest.TestCase):
             self.assertIn("sudo and system commands are explicitly allowed", captured["system"])
 
 
+class TestGate(unittest.TestCase):
+    def _setup_env(self, tmp: str):
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir(exist_ok=True)
+        cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+        store = NvmeStore(cfg.nvme_dir)
+        store.init_storage()
+        judge = HybridLLMJudge(cfg)
+        return repo, cfg, store, judge
+
+    def test_pre_invocation_dedupes_by_prompt_hash_across_turns(self):
+        from lib.gate import handle_pre_invocation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, _ = self._setup_env(tmp)
+            p1 = {
+                "conversationId": "c1",
+                "cwd": str(repo),
+                "lastUserInput": "Build a custom authentication hook plugin for Antigravity",
+                "invocationNum": 1,
+            }
+            r1 = handle_pre_invocation(p1, cfg, store)
+            self.assertIn("injectSteps", r1)
+            self.assertIn("<PRE_TASK_GATE>", r1["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            r1_inner = handle_pre_invocation({**p1, "invocationNum": 2}, cfg, store)
+            self.assertEqual(r1_inner, {})
+
+            st = store.load_session("c1")
+            st["clarified"] = True
+            store.save_session("c1", st)
+
+            p2 = {**p1, "invocationNum": 5, "lastUserInput": "Refactor the billing database schema and add migrations"}
+            r2 = handle_pre_invocation(p2, cfg, store)
+            self.assertIn("injectSteps", r2)
+            self.assertFalse(store.load_session("c1")["clarified"])
+
+    def test_awaiting_answer_preserves_long_clarification_reply(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_invocation, handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            handle_pre_invocation(
+                {"conversationId": "c2", "cwd": str(repo), "lastUserInput": "Configure JudgeGuard storage hooks", "invocationNum": 1},
+                cfg,
+                store,
+            )
+            ask_res = handle_pre_tool_use(
+                {
+                    "conversationId": "c2",
+                    "cwd": str(repo),
+                    "lastUserInput": "Configure JudgeGuard storage hooks",
+                    "toolCall": {"name": "ask_question", "args": {"questions": []}},
+                },
+                cfg,
+                store,
+                judge,
+            )
+            self.assertEqual(ask_res, {"decision": "allow"})
+            self.assertTrue(store.load_session("c2")["awaiting_answer"])
+
+            reply_inv = handle_pre_invocation(
+                {
+                    "conversationId": "c2",
+                    "cwd": str(repo),
+                    "lastUserInput": "Use SQLite WAL on NVMe and push only feature branches",
+                    "invocationNum": 3,
+                },
+                cfg,
+                store,
+            )
+            self.assertEqual(reply_inv, {})
+            st = store.load_session("c2")
+            self.assertTrue(st["clarified"])
+            self.assertFalse(st["awaiting_answer"])
+
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}):
+                write_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c2",
+                        "cwd": str(repo),
+                        "lastUserInput": "Use SQLite WAL on NVMe and push only feature branches",
+                        "toolCall": {"name": "write_file", "args": {"Path": str(repo / "a.py")}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(write_res, {"decision": "allow"})
+
+    def test_short_continuation_and_subagent_bypass_question_gate(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_invocation, handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            for msg in ("nastavi", "da", "/compact"):
+                self.assertEqual(
+                    handle_pre_invocation({"conversationId": "c3", "cwd": str(repo), "lastUserInput": msg, "invocationNum": 1}, cfg, store),
+                    {},
+                )
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}) as ev:
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "sub-1",
+                        "parentConversationId": "parent-123",
+                        "cwd": str(repo),
+                        "lastUserInput": "Implement module x",
+                        "toolCall": {"name": "write_file", "args": {"Path": str(repo / "x.py")}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {"decision": "allow"})
+            ev.assert_called_once()
+
+    def test_ui_meta_fast_allow_and_sudo_allowed_after_clarification(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            st = store.load_session("c4")
+            st["clarified"] = True
+            store.save_session("c4", st)
+
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}) as ev:
+                for tool in ("update_focus", "update_steps"):
+                    r = handle_pre_tool_use(
+                        {"conversationId": "c4", "cwd": str(repo), "lastUserInput": "Restart ollama daemon", "toolCall": {"name": tool, "args": {}}},
+                        cfg,
+                        store,
+                        judge,
+                    )
+                    self.assertEqual(r, {"decision": "allow"})
+                ev.assert_not_called()
+
+                sudo_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c4",
+                        "cwd": str(repo),
+                        "lastUserInput": "Restart ollama daemon",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo systemctl restart ollama"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(sudo_res, {"decision": "allow"})
+                ev.assert_called_once()
+
+    def test_shell_redirection_requires_clarification_while_read_probe_allowed(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}) as ev:
+                deny_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c5",
+                        "cwd": str(repo),
+                        "lastUserInput": "Create a new config system in this repository",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "cat <<'EOF' > x.py\nprint(1)\nEOF"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(deny_res["decision"], "deny")
+                ev.assert_not_called()
+
+                read_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c5",
+                        "cwd": str(repo),
+                        "lastUserInput": "Create a new config system in this repository",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(read_res, {"decision": "allow"})
+                ev.assert_called_once()
+
+    def test_reality_drift_returns_deny_not_ask(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use, handle_session_start, tail_transcript
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            with patch.object(judge, "warm_ollama", return_value=True):
+                start_res = handle_session_start({"conversationId": "c6", "cwd": str(repo)}, cfg, store, judge)
+            self.assertIn("<JUDGEGUARD_NVME>", start_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            tx = repo / "transcript.jsonl"
+            tx.write_text('{"content":"line1"}\n{"content":"final summary"}\n', encoding="utf-8")
+            self.assertIn("final summary", tail_transcript(str(tx)))
+
+            st = store.load_session("c6")
+            st["clarified"] = True
+            store.save_session("c6", st)
+            with patch.object(judge, "evaluate_step", return_value={"ok": False, "why": "Unrelated target foo.py", "backend": "cloud", "authoritative": True}):
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c6",
+                        "cwd": str(repo),
+                        "lastUserInput": "Fix auth",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "foo.py")}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {"decision": "deny", "reason": "[JudgeGuard] Unrelated target foo.py"})
+
+
 if __name__ == "__main__":
     unittest.main()

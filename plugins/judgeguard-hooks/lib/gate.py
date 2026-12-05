@@ -1,0 +1,321 @@
+"""Hook routing for SessionStart, PreInvocation, and PreToolUse (Question Gate + Reality Check)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any, Literal
+
+from lib.config import JudgeConfig
+from lib.llm_judge import HybridLLMJudge, build_judge_payload
+from lib.state import NvmeStore, resolve_cwd
+
+UI_META_TOOLS = {"update_focus", "update_steps"}
+CLARIFY_TOOLS = {"ask_question", "user_input"}
+READ_ONLY_TOOLS = {
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+    "find_files",
+    "list_resources",
+    "read_resource",
+}
+TRIVIAL_WORDS = {
+    "da",
+    "ne",
+    "ok",
+    "oki",
+    "yes",
+    "no",
+    "nastavi",
+    "continue",
+    "odobravam",
+    "prihvatam",
+    "slazem se",
+    "pristup a",
+    "pristup b",
+    "pristup c",
+    "approved",
+    "proceed",
+    "go",
+    "go ahead",
+    "vazi",
+    "dobro",
+    "moze",
+    "kreni",
+    "pozdrav",
+    "cao",
+    "hi",
+    "hello",
+}
+_SHELL_META_MUTATION_RE = re.compile(
+    r"(?:>>?|\$\(|`|\|\s*(?:tee|sh|bash|zsh|python\d*|node)\b|sed\s+-i|\b(?:tee|rm|mv|cp|mkdir|rmdir|touch|chmod|chown|dd|mkfs|apt|pip\s+install|npm\s+install|agy\s+plugin\s+install)\b|\bgit\s+(?:add|commit|push|checkout|reset|rebase|merge|cherry-pick)\b|\bpython\d*\s+-c\b)",
+    re.IGNORECASE,
+)
+_SAFE_READ_CMD_RE = re.compile(
+    r"^\s*(?:sudo\s+)?(?:git\s+(?:status|log|diff|branch|show|rev-parse)\b|ls\b|cat\b|head\b|tail\b|pwd\b|which\b|env\b|ps\b|df\b|lsblk\b|ss\b|rg\b|grep\b|find\b(?![^\n]*(?:-delete|-exec))|pytest\b|\.venv/bin/pytest\b|systemctl\s+status\b|agy\s+plugin\s+(?:list|validate)\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_tool(tool_name: str, args: dict[str, Any] | None = None) -> Literal["ui_meta", "clarify", "read_only", "mutating"]:
+    """Classify an Antigravity tool call into routing categories."""
+    name = (tool_name or "").strip().lower()
+    if name in UI_META_TOOLS:
+        return "ui_meta"
+    if name in CLARIFY_TOOLS:
+        return "clarify"
+    if name in READ_ONLY_TOOLS:
+        return "read_only"
+    if name == "run_command":
+        cmd = str((args or {}).get("CommandLine") or (args or {}).get("command") or "").strip()
+        if cmd and _SAFE_READ_CMD_RE.search(cmd) and not _SHELL_META_MUTATION_RE.search(cmd):
+            if not any(sep in cmd for sep in (";", "&&", "||", "\n")):
+                return "read_only"
+        return "mutating"
+    return "mutating"
+
+
+def is_trivial_prompt(prompt: str | None) -> bool:
+    """Return True for empty, slash-command, or short confirmation/continuation inputs."""
+    raw = (prompt or "").strip()
+    if not raw or raw.startswith("/"):
+        return True
+    cleaned = re.sub(r"[^\w\s]", "", raw.lower()).strip()
+    if len(raw) <= 28 and cleaned in TRIVIAL_WORDS:
+        return True
+    return False
+
+
+def _prompt_hash(prompt: str | None) -> str:
+    return hashlib.sha256((prompt or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, Any]:
+    """Update per-conversation session state cleanly across turn boundaries."""
+    session = store.load_session(conv_id)
+    new_hash = _prompt_hash(prompt)
+    old_hash = session.get("last_prompt_hash") or ""
+    if new_hash == old_hash:
+        return session
+
+    was_awaiting = bool(session.get("awaiting_answer"))
+    session["last_prompt_hash"] = new_hash
+    session["continuation_count"] = 0
+    session["touched_files"] = []
+    session["turn_tool_calls"] = 0
+    session["worklog_started_prompt_hash"] = ""
+
+    if was_awaiting:
+        session["awaiting_answer"] = False
+        session["clarified"] = True
+        session["injected_for_prompt_hash"] = new_hash
+    elif is_trivial_prompt(prompt):
+        session["injected_for_prompt_hash"] = new_hash
+    elif not old_hash and session.get("clarified"):
+        session["active_topic_prompt"] = (prompt or "")[:400]
+        session["injected_for_prompt_hash"] = new_hash
+    else:
+        session["clarified"] = False
+        session["awaiting_answer"] = False
+        session["active_topic_prompt"] = (prompt or "")[:400]
+        session["injected_for_prompt_hash"] = ""
+
+    store.save_session(conv_id, session)
+    return session
+
+
+def _extract_target_path(args: dict[str, Any], cwd: Path) -> str | None:
+    for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            p = Path(val).expanduser()
+            return str(p if p.is_absolute() else (cwd / p))
+    return None
+
+
+def _git_branch(cwd: Path) -> str | None:
+    if not cwd.is_dir():
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(cwd), "symbolic-ref", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        branch = res.stdout.strip()
+        return branch if res.returncode == 0 and branch else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def extract_grounding(cwd: Path, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Collect real filesystem and git grounding facts for JudgeGuard."""
+    target = _extract_target_path(args, cwd)
+    target_exists: bool | None = None
+    parent_exists: bool | None = None
+    if target is not None:
+        t_path = Path(target)
+        target_exists = t_path.exists()
+        parent_exists = t_path.parent.exists()
+    return {
+        "cwd": str(cwd),
+        "git_branch": _git_branch(cwd),
+        "target_path": target,
+        "target_exists": target_exists,
+        "parent_exists": parent_exists,
+    }
+
+
+def tail_transcript(transcript_path: str | None, max_chars: int = 2000) -> str:
+    """Read tail snippets from Antigravity conversation transcript JSONL safely."""
+    if not transcript_path:
+        return ""
+    path = Path(transcript_path).expanduser()
+    if not path.is_file():
+        return ""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > max_chars * 4:
+                fh.seek(-max_chars * 4, os.SEEK_END)
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+    snippets: list[str] = []
+    for line in raw.splitlines()[-25:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            content = obj.get("content") or obj.get("text") or obj.get("thinking")
+            if isinstance(content, str) and content.strip():
+                snippets.append(content.strip()[:500])
+        except json.JSONDecodeError:
+            snippets.append(line[:300])
+    joined = "\n".join(snippets) if snippets else raw
+    return joined[-max_chars:]
+
+
+def _summarize_action(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name == "run_command":
+        return str(args.get("CommandLine") or args.get("command") or "")[:240]
+    for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "DirectoryPath", "Query"):
+        if args.get(key):
+            return f"{key}={str(args[key])[:180]}"
+    return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:180]
+
+
+def handle_session_start(
+    payload: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+    judge: HybridLLMJudge,
+) -> dict[str, Any]:
+    """Initialize NVMe runtime, warm local Ollama, replay deferred sync, and inject status."""
+    store.init_storage()
+    warmed = judge.warm_ollama(timeout=2.0)
+    replayed = 0
+    try:
+        from lib.github_sync import replay_pending_sync
+
+        replayed = replay_pending_sync(cfg, store)
+    except ImportError:
+        pass
+
+    msg = (
+        f"<JUDGEGUARD_NVME>NVMe={cfg.nvme_dir} | Judge={cfg.ollama_model}+{cfg.cloud_model} "
+        f"(warm={int(warmed)}, synced={replayed}) | Policy: Nema zabrana (full sudo), "
+        f"priority=REALNOST i SMISAO. Clarify ambiguous tasks first.</JUDGEGUARD_NVME>"
+    )
+    return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+) -> dict[str, Any]:
+    """Inject a compact Pre-Task Gate prompt once per new unclarified user task."""
+    conv_id = str(payload.get("conversationId") or "default")
+    prompt = str(payload.get("lastUserInput") or "")
+    session = _sync_turn_state(store, conv_id, prompt)
+
+    if payload.get("parentConversationId") or is_trivial_prompt(prompt) or session.get("clarified"):
+        return {}
+
+    new_hash = _prompt_hash(prompt)
+    if session.get("injected_for_prompt_hash") == new_hash:
+        return {}
+
+    session["injected_for_prompt_hash"] = new_hash
+    store.save_session(conv_id, session)
+    msg = (
+        "<PRE_TASK_GATE>New task detected: clarify ambiguous requirements with the user "
+        "(`ask_question` or direct concise question) BEFORE making edits or mutating commands.</PRE_TASK_GATE>"
+    )
+    return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+
+
+def handle_pre_tool_use(
+    payload: dict[str, Any],
+    cfg: JudgeConfig,
+    store: NvmeStore,
+    judge: HybridLLMJudge,
+) -> dict[str, Any]:
+    """Enforce Pre-Task Question Gate and Reality/Sense/Workflow JudgeGuard check."""
+    conv_id = str(payload.get("conversationId") or "default")
+    prompt = str(payload.get("lastUserInput") or "")
+    cwd = resolve_cwd(payload)
+    session = _sync_turn_state(store, conv_id, prompt)
+
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or "")
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    kind = classify_tool(tool_name, args)
+
+    if kind == "ui_meta":
+        return {"decision": "allow"}
+
+    if kind == "clarify":
+        session["clarified"] = True
+        session["awaiting_answer"] = True
+        store.save_session(conv_id, session)
+        return {"decision": "allow"}
+
+    is_subagent = bool(payload.get("parentConversationId"))
+    if kind == "mutating" and not is_subagent and not session.get("clarified") and not is_trivial_prompt(prompt):
+        reason = "[JudgeGuard] Clarify ambiguous task scope with `ask_question` before mutating actions."
+        store.record_verdict(conv_id, tool_name, "DENY", reason, "gate")
+        return {"decision": "deny", "reason": reason}
+
+    grounding = extract_grounding(cwd, tool_name, args)
+    grounding["clarified"] = bool(session.get("clarified") or is_subagent)
+    trace = store.recent_workflow_trace(conv_id, limit=8)
+    action = {"tool": tool_name, "summary": _summarize_action(tool_name, args)}
+    verdict = judge.evaluate_step(build_judge_payload(prompt, trace, grounding, action))
+
+    store.record_verdict(
+        conv_id,
+        tool_name,
+        "ALLOW" if verdict.get("ok") else "DENY",
+        str(verdict.get("why", "")),
+        str(verdict.get("backend", "")),
+    )
+    if verdict.get("ok"):
+        return {"decision": "allow"}
+
+    why = str(verdict.get("why") or "Action failed Reality/Sense workflow check.")
+    return {"decision": "deny", "reason": f"[JudgeGuard] {why}"}
