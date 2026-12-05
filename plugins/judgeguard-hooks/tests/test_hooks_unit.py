@@ -461,5 +461,88 @@ class TestGate(unittest.TestCase):
             self.assertEqual(res, {"decision": "deny", "reason": "[JudgeGuard] Unrelated target foo.py"})
 
 
+class TestLogger(unittest.TestCase):
+    def test_post_tool_use_tracks_touched_files_and_logs_zero_network(self):
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# WORK_LOG\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme")})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+
+            p1 = {
+                "conversationId": "c-log-1",
+                "cwd": str(repo),
+                "stepIdx": 3,
+                "lastUserInput": "Implement authentication middleware cleanly",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "auth.py")}},
+            }
+            p2 = {
+                "conversationId": "c-log-1",
+                "cwd": str(repo),
+                "stepIdx": 4,
+                "lastUserInput": "Implement authentication middleware cleanly",
+                "toolCall": {"name": "write_file", "args": {"TargetFile": "src/token.py"}},
+            }
+            self.assertEqual(handle_post_tool_use(p1, cfg, store), {})
+            self.assertEqual(handle_post_tool_use(p2, cfg, store), {})
+
+            st = store.load_session("c-log-1")
+            self.assertEqual(st["touched_files"], ["src/auth.py", "src/token.py"])
+            self.assertEqual(st["turn_tool_calls"], 2)
+            trace = store.recent_workflow_trace("c-log-1", limit=5)
+            self.assertEqual(len(trace), 2)
+            wl_lines = [ln for ln in (repo / "WORK_LOG.md").read_text(encoding="utf-8").splitlines() if "🟡 Starting" in ln]
+            self.assertEqual(len(wl_lines), 1)
+
+    def test_worklog_missing_trailing_newline(self):
+        from lib.logger import append_worklog_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wl = Path(tmp) / "WORK_LOG.md"
+            wl.write_text("# Log", encoding="utf-8")
+            append_worklog_entry(wl, "🟡 Starting Update hooks")
+            append_worklog_entry(wl, "✅ Completed Update hooks")
+            self.assertEqual(
+                wl.read_text(encoding="utf-8"),
+                "# Log\n🟡 Starting Update hooks\n✅ Completed Update hooks\n",
+            )
+
+    def test_post_tool_use_logs_error_status(self):
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme")})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+
+            res = handle_post_tool_use(
+                {
+                    "conversationId": "c-log-err",
+                    "cwd": str(repo),
+                    "stepIdx": 7,
+                    "lastUserInput": "Run unit tests",
+                    "error": "exit status 1",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                },
+                cfg,
+                store,
+            )
+            self.assertEqual(res, {})
+            trace = store.recent_workflow_trace("c-log-err", limit=5)
+            self.assertTrue(trace and "-> err" in trace[-1])
+            self.assertIn("🛑", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
