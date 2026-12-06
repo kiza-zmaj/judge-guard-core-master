@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Antigravity lifecycle hook dispatcher for judgeguard-hooks (Python 3.12 stdlib only)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+from lib.config import load_config
+from lib.gate import handle_pre_invocation, handle_pre_tool_use, handle_session_start
+from lib.github_sync import handle_stop
+from lib.llm_judge import HybridLLMJudge
+from lib.logger import handle_post_tool_use
+from lib.state import NvmeStore, resolve_cwd
+
+
+def _read_stdin_json() -> dict[str, Any]:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def dispatch(event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch a single Antigravity hook event to its handler."""
+    cwd = resolve_cwd(payload)
+    cfg = load_config(cwd=cwd)
+    store = NvmeStore(cfg.nvme_dir)
+    judge = HybridLLMJudge(cfg)
+
+    if event == "SessionStart":
+        return handle_session_start(payload, cfg, store, judge)
+    if event == "PreInvocation":
+        return handle_pre_invocation(payload, cfg, store)
+    if event == "PreToolUse":
+        return handle_pre_tool_use(payload, cfg, store, judge)
+    if event == "PostToolUse":
+        return handle_post_tool_use(payload, cfg, store)
+    if event == "Stop":
+        return handle_stop(payload, cfg, store, judge)
+    return {}
+
+
+def main() -> int:
+    payload = _read_stdin_json()
+    event = sys.argv[1] if len(sys.argv) > 1 else str(payload.get("hookEventName") or "")
+    try:
+        result = dispatch(event, payload)
+    except Exception as exc:  # pragma: no cover - defensive runtime guard
+        sys.stderr.write(f"[judgeguard-hooks] {event} error: {exc}\n")
+        if event == "PreToolUse":
+            if os.environ.get("JG_OFFLINE_POLICY", "").lower() == "warn":
+                result = {"decision": "allow"}
+            else:
+                result = {"decision": "deny", "reason": f"JudgeGuard internal error: {str(exc)[:120]}"}
+        else:
+            result = {}
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

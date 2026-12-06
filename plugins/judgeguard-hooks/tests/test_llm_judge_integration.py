@@ -1,0 +1,168 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+BIN_PATH = PLUGIN_DIR / "bin" / "jg-hook"
+NVME_TEST_ROOT = Path("/mnt/nvme/workspaces/kizamladjanijebac/judgeguard/_integration_test")
+
+
+class TestLiveIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.nvme_dir = NVME_TEST_ROOT / f"run_{os.getpid()}"
+        self.nvme_dir.mkdir(parents=True, exist_ok=True)
+        self.repo = Path(tempfile.mkdtemp(prefix="jg_int_repo_"))
+        (self.repo / "WORK_LOG.md").write_text("# Integration Log\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.nvme_dir, ignore_errors=True)
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _run_hook(self, event: str, payload: dict, extra_env: dict | None = None) -> dict:
+        env = dict(os.environ)
+        env["JG_NVME_DIR"] = str(self.nvme_dir)
+        env["JG_AUTO_COMMIT"] = "off"
+        env["HTTP_PROXY"] = "http://127.0.0.1:46161"
+        env["HTTPS_PROXY"] = "http://127.0.0.1:46161"
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            [str(BIN_PATH), event],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            cwd=str(PLUGIN_DIR),
+            env=env,
+            timeout=25,
+            check=True,
+        )
+        return json.loads(res.stdout.strip())
+
+    def test_end_to_end_live_nvme_ollama_and_openwebui_cloud(self) -> None:
+        conv_id = f"int-{os.getpid()}"
+        prompt = "Check ollama service status cleanly and inspect hook files"
+
+        start_out = self._run_hook("SessionStart", {"conversationId": conv_id, "workspacePaths": [str(self.repo)]})
+        self.assertIn("<JUDGEGUARD_NVME>", start_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        inv1 = self._run_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "cwd": str(self.repo), "lastUserInput": prompt, "invocationNum": 1},
+        )
+        self.assertIn("<PRE_TASK_GATE>", inv1["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        inv2 = self._run_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "cwd": str(self.repo), "lastUserInput": prompt, "invocationNum": 2},
+        )
+        self.assertEqual(inv2, {})
+
+        # Clarify gate via ask_question so Reality/Sense LLM check runs on mutating steps
+        ask_out = self._run_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "lastUserInput": prompt,
+                "toolCall": {"name": "ask_question", "args": {"questions": []}},
+            },
+        )
+        self.assertEqual(ask_out, {"decision": "allow"})
+
+        # Aligned sudo command must pass on live local Ollama (Nema zabrana)
+        sudo_out = self._run_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "lastUserInput": prompt,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo systemctl status ollama"}},
+            },
+        )
+        self.assertEqual(sudo_out, {"decision": "allow"})
+
+        post_out = self._run_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "stepIdx": 3,
+                "lastUserInput": prompt,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo systemctl status ollama"}},
+            },
+        )
+        self.assertEqual(post_out, {})
+
+        (self.repo / "hooks.json").write_text("{}\n", encoding="utf-8")
+        # Live OpenWebUI Cloud proxy check with HTTP_PROXY=127.0.0.1:46161 in env (non-repeated step)
+        cloud_out = self._run_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "lastUserInput": prompt,
+                "toolCall": {"name": "read_file", "args": {"Path": str(self.repo / "hooks.json")}},
+            },
+            extra_env={"JG_JUDGE_MODE": "cloud"},
+        )
+        self.assertEqual(cloud_out, {"decision": "allow"})
+
+        read_post = self._run_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "stepIdx": 4,
+                "lastUserInput": prompt,
+                "toolCall": {"name": "read_file", "args": {"Path": str(self.repo / "hooks.json")}},
+            },
+        )
+        self.assertEqual(read_post, {})
+
+        # Nonsensical nonexistent-dir target unrelated to task must be denied by Reality/Sense check
+        drift_out = self._run_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "lastUserInput": prompt,
+                "toolCall": {"name": "write_file", "args": {"Path": "/nonexistent_xyz_dir_999/pizza_order.py"}},
+            },
+        )
+        self.assertEqual(drift_out["decision"], "deny")
+
+        tx = self.repo / "transcript.jsonl"
+        tx.write_text(
+            '{"content":"Verified ollama service status active via sudo systemctl status ollama and inspected hooks.json."}\n',
+            encoding="utf-8",
+        )
+        stop_out = self._run_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "lastUserInput": prompt,
+                "transcriptPath": str(tx),
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+            },
+        )
+        self.assertEqual(stop_out, {})
+
+        db_path = self.nvme_dir / "judgeguard_hooks.db"
+        self.assertTrue(db_path.exists())
+        conn = sqlite3.connect(db_path)
+        verdicts_cnt = conn.execute("SELECT COUNT(*) FROM verdicts WHERE conversation_id=?", (conv_id,)).fetchone()[0]
+        turns_cnt = conn.execute("SELECT COUNT(*) FROM turns WHERE conversation_id=?", (conv_id,)).fetchone()[0]
+        conn.close()
+        self.assertGreaterEqual(verdicts_cnt, 4)
+        self.assertGreaterEqual(turns_cnt, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
