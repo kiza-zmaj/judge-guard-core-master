@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from lib.config import JudgeConfig, load_config
-from lib.gate import _git_branch, _prompt_hash, tail_transcript
+from lib.gate import _git_branch, _prompt_hash, resolve_effective_prompt, tail_transcript
 from lib.llm_judge import HybridLLMJudge, build_judge_payload
 from lib.logger import append_worklog_entry
 from lib.state import NvmeStore, resolve_cwd
@@ -281,15 +281,20 @@ def handle_stop(
         store.record_turn(conv_id, p_hash, term_reason, None)
         return {}
 
+    if payload.get("fullyIdle") is False:
+        store.record_turn(conv_id, p_hash, "AWAIT_IDLE", None)
+        return {}
+
     if bool(payload.get("continuationActive")) or int(session.get("continuation_count") or 0) >= 1:
         store.record_turn(conv_id, p_hash, "STOP_AFTER_CONTINUE", None)
         return {}
 
+    effective_prompt = resolve_effective_prompt(payload, session, store)
     trace = store.recent_workflow_trace(conv_id, limit=10)
     final_output = tail_transcript(payload.get("transcriptPath"), max_chars=2000)
     verdict = judge.evaluate_stop(
         build_judge_payload(
-            prompt,
+            effective_prompt,
             trace,
             {"cwd": str(cwd), "git_branch": _git_branch(cwd)},
             {"tool": "stop", "final_output": final_output},

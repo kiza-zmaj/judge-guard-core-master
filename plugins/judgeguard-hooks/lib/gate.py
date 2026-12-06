@@ -84,6 +84,20 @@ def classify_tool(tool_name: str, args: dict[str, Any] | None = None) -> Literal
     return "mutating"
 
 
+_CONTINUATION_RE = re.compile(
+    r"(?:nemoj\s+da\s+zaustavlja\w*|zavrs\w*|izvrs\w*|uradi\s+(?:sve\s+)?do\s+kraja|end\s+to\s+end|keep\s+going|finish\s+it|don'?t\s+stop)",
+    re.IGNORECASE,
+)
+
+
+def is_continuation_directive(prompt: str | None) -> bool:
+    """Return True for mid-task continuation directives (including multi-word Serbian phrases)."""
+    raw = (prompt or "").strip()
+    if not raw or len(raw) > 90:
+        return False
+    return bool(_CONTINUATION_RE.search(raw))
+
+
 def is_trivial_prompt(prompt: str | None) -> bool:
     """Return True for empty, slash-command, or short confirmation/continuation inputs."""
     raw = (prompt or "").strip()
@@ -93,6 +107,58 @@ def is_trivial_prompt(prompt: str | None) -> bool:
     if len(raw) <= 28 and cleaned in TRIVIAL_WORDS:
         return True
     return False
+
+
+def extract_prompt_fallback(transcript_path: str | None) -> str:
+    """Recover initial task prompt from transcript JSONL when lastUserInput is empty (e.g., subagents)."""
+    if not transcript_path:
+        return ""
+    path = Path(transcript_path).expanduser()
+    if not path.is_file():
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= 40:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("source") == "SYSTEM_SDK":
+                    continue
+                content = str(obj.get("content") or obj.get("text") or "").strip()
+                if not content:
+                    continue
+                if "<SYSTEM_MESSAGE>" in content and "content=" in content:
+                    content = content.split("content=", 1)[1]
+                cleaned = re.sub(r"</?(?:SYSTEM_MESSAGE|USER_REQUEST|ADDITIONAL_METADATA)>", " ", content)
+                cleaned = " ".join(cleaned.split())
+                if cleaned:
+                    return cleaned[:400]
+    except OSError:
+        return ""
+    return ""
+
+
+def resolve_effective_prompt(payload: dict[str, Any], session: dict[str, Any], store: NvmeStore | None = None) -> str:
+    """Return non-empty prompt for JudgeGuard evaluation across root turns and subagents."""
+    raw = str(payload.get("lastUserInput") or "").strip()
+    active = str(session.get("active_topic_prompt") or "").strip()
+    if raw and not (active and (is_trivial_prompt(raw) or is_continuation_directive(raw))):
+        return raw[:400]
+    if active:
+        return active[:400]
+    fallback = extract_prompt_fallback(payload.get("transcriptPath"))
+    if fallback:
+        session["active_topic_prompt"] = fallback
+        if store is not None:
+            store.save_session(str(payload.get("conversationId") or "default"), session)
+        return fallback
+    return raw[:400]
 
 
 def _prompt_hash(prompt: str | None) -> str:
@@ -108,6 +174,7 @@ def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, A
         return session
 
     was_awaiting = bool(session.get("awaiting_answer"))
+    has_active_topic = bool(str(session.get("active_topic_prompt") or "").strip())
     session["last_prompt_hash"] = new_hash
     session["continuation_count"] = 0
     session["touched_files"] = []
@@ -118,7 +185,7 @@ def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, A
         session["awaiting_answer"] = False
         session["clarified"] = True
         session["injected_for_prompt_hash"] = new_hash
-    elif is_trivial_prompt(prompt):
+    elif is_trivial_prompt(prompt) or (has_active_topic and is_continuation_directive(prompt)):
         session["injected_for_prompt_hash"] = new_hash
     elif not old_hash and session.get("clarified"):
         session["active_topic_prompt"] = (prompt or "")[:400]
@@ -214,7 +281,12 @@ def _summarize_action(tool_name: str, args: dict[str, Any]) -> str:
         return str(args.get("CommandLine") or args.get("command") or "")[:240]
     for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "DirectoryPath", "Query"):
         if args.get(key):
-            return f"{key}={str(args[key])[:180]}"
+            base = f"{key}={str(args[key])[:140]}"
+            hunk_src = args.get("Target") or args.get("TargetContent") or args.get("Replacement") or args.get("Content")
+            if isinstance(hunk_src, str) and hunk_src.strip():
+                snippet = " ".join(hunk_src.split())[:48]
+                return f"{base} [{snippet}]"
+            return base
     return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:180]
 
 
@@ -254,6 +326,8 @@ def handle_pre_invocation(
     session = _sync_turn_state(store, conv_id, prompt)
 
     if payload.get("parentConversationId") or is_trivial_prompt(prompt) or session.get("clarified"):
+        return {}
+    if session.get("active_topic_prompt") and is_continuation_directive(prompt):
         return {}
 
     new_hash = _prompt_hash(prompt)
@@ -296,16 +370,23 @@ def handle_pre_tool_use(
         return {"decision": "allow"}
 
     is_subagent = bool(payload.get("parentConversationId"))
-    if kind == "mutating" and not is_subagent and not session.get("clarified") and not is_trivial_prompt(prompt):
+    if (
+        kind == "mutating"
+        and not is_subagent
+        and not session.get("clarified")
+        and not is_trivial_prompt(prompt)
+        and not is_continuation_directive(prompt)
+    ):
         reason = "[JudgeGuard] Clarify ambiguous task scope with `ask_question` before mutating actions."
         store.record_verdict(conv_id, tool_name, "DENY", reason, "gate")
         return {"decision": "deny", "reason": reason}
 
+    effective_prompt = resolve_effective_prompt(payload, session, store)
     grounding = extract_grounding(cwd, tool_name, args)
     grounding["clarified"] = bool(session.get("clarified") or is_subagent)
     trace = store.recent_workflow_trace(conv_id, limit=8)
     action = {"tool": tool_name, "summary": _summarize_action(tool_name, args)}
-    verdict = judge.evaluate_step(build_judge_payload(prompt, trace, grounding, action))
+    verdict = judge.evaluate_step(build_judge_payload(effective_prompt, trace, grounding, action))
 
     store.record_verdict(
         conv_id,

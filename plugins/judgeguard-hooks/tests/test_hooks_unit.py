@@ -460,6 +460,92 @@ class TestGate(unittest.TestCase):
                 )
             self.assertEqual(res, {"decision": "deny", "reason": "[JudgeGuard] Unrelated target foo.py"})
 
+    def test_subagent_empty_last_user_input_reads_transcript_prompt(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            tx = repo / "sub_tx.jsonl"
+            tx.write_text(
+                json.dumps({"step_index": 1, "source": "SYSTEM", "content": "Perform a read-only Senior Code Review of hooks"}) + "\n",
+                encoding="utf-8",
+            )
+            seen = {}
+
+            def fake_eval(payload):
+                seen.update(payload)
+                return {"ok": True, "why": "", "backend": "ollama", "authoritative": True}
+
+            with patch.object(judge, "evaluate_step", side_effect=fake_eval):
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "sub-empty-prompt",
+                        "parentConversationId": "parent-0",
+                        "cwd": str(repo),
+                        "lastUserInput": "",
+                        "transcriptPath": str(tx),
+                        "toolCall": {"name": "read_file", "args": {"Path": str(tx)}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {"decision": "allow"})
+            self.assertIn("Senior Code Review", seen.get("user_prompt", ""))
+
+    def test_serbian_continuation_directives_preserve_clarified_state(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_invocation, handle_pre_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            handle_pre_invocation(
+                {"conversationId": "c-cont", "cwd": str(repo), "lastUserInput": "Implement feature X", "invocationNum": 1},
+                cfg,
+                store,
+            )
+            handle_pre_tool_use(
+                {
+                    "conversationId": "c-cont",
+                    "cwd": str(repo),
+                    "lastUserInput": "Implement feature X",
+                    "toolCall": {"name": "ask_question", "args": {}},
+                },
+                cfg,
+                store,
+                judge,
+            )
+            for phrase in ("nemoj da zaustavljas zadakat???! zavrsi ga", "zavrsi sve end to end"):
+                inv = handle_pre_invocation(
+                    {"conversationId": "c-cont", "cwd": str(repo), "lastUserInput": phrase, "invocationNum": 6},
+                    cfg,
+                    store,
+                )
+                self.assertEqual(inv, {})
+                self.assertTrue(store.load_session("c-cont")["clarified"])
+                with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}):
+                    w = handle_pre_tool_use(
+                        {
+                            "conversationId": "c-cont",
+                            "cwd": str(repo),
+                            "lastUserInput": phrase,
+                            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "a.py"), "Target": "x"}},
+                        },
+                        cfg,
+                        store,
+                        judge,
+                    )
+                    self.assertEqual(w, {"decision": "allow"})
+
+    def test_summarize_action_distinguishes_distinct_edit_hunks(self):
+        from lib.gate import _summarize_action
+
+        s1 = _summarize_action("edit_file", {"Path": "judge_guard.py", "Target": "PROJECT_ESSENCE = 'old'"})
+        s2 = _summarize_action("edit_file", {"Path": "judge_guard.py", "Target": "def _is_dangerous_command(self):"})
+        self.assertIn("judge_guard.py", s1)
+        self.assertNotEqual(s1, s2)
+
 
 class TestLogger(unittest.TestCase):
     def test_post_tool_use_tracks_touched_files_and_logs_zero_network(self):
@@ -763,6 +849,43 @@ class TestGitHubSync(unittest.TestCase):
             result = maybe_commit_per_tool(repo, st, cfg, store)
             self.assertIsNotNone(result)
             self.assertIn(result["status"], {"committed_pushed", "committed_queued"})
+
+    def test_stop_skips_audit_and_commit_when_not_fully_idle(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = self._init_repo_with_remote(root)
+            (repo / "wip.py").write_text("x = 1\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("s-idle")
+            st["touched_files"] = ["wip.py"]
+            store.save_session("s-idle", st)
+            judge = HybridLLMJudge(cfg)
+            before_sha = self._git(repo, "rev-parse", "HEAD")
+
+            with patch.object(judge, "evaluate_stop") as ev:
+                res = handle_stop(
+                    {
+                        "conversationId": "s-idle",
+                        "cwd": str(repo),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "fullyIdle": False,
+                        "lastUserInput": "Run subagent review",
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {})
+            ev.assert_not_called()
+            self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_sha)
 
 
 if __name__ == "__main__":
