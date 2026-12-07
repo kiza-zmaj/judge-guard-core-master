@@ -61,7 +61,7 @@ _SHELL_META_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_READ_CMD_RE = re.compile(
-    r"^\s*(?:sudo\s+)?(?:git\s+(?:status|log|diff|branch|show|rev-parse)\b|ls\b|cat\b|head\b|tail\b|pwd\b|which\b|env\b|ps\b|df\b|lsblk\b|ss\b|rg\b|grep\b|find\b(?![^\n]*(?:-delete|-exec))|pytest\b|\.venv/bin/pytest\b|systemctl\s+status\b|agy\s+plugin\s+(?:list|validate)\b)",
+    r"^\s*(?:sudo\s+)?(?:git\s+(?:status|log|diff|branch|show|rev-parse)\b|ls\b|cat\b|head\b|tail\b|pwd\b|which\b|env\b|ps\b|df\b|lsblk\b|ss\b|rg\b|grep\b|find\b(?![^\n]*(?:-delete|-exec))|pytest\b|\.venv/bin/pytest\b|systemctl\s+(?:--user\s+)?status\b|journalctl\b|ollama\s+(?:ps|list|show)\b|free\b|lscpu\b|lspci\b|agy\s+plugin\s+(?:list|validate)\b)",
     re.IGNORECASE,
 )
 
@@ -227,21 +227,18 @@ def _git_branch(cwd: Path) -> str | None:
 
 
 def extract_grounding(cwd: Path, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Collect real filesystem and git grounding facts for JudgeGuard."""
+    """Collect real filesystem and git grounding facts for JudgeGuard without null noise."""
+    grounding: dict[str, Any] = {"cwd": str(cwd)}
+    branch = _git_branch(cwd)
+    if branch is not None:
+        grounding["git_branch"] = branch
     target = _extract_target_path(args, cwd)
-    target_exists: bool | None = None
-    parent_exists: bool | None = None
     if target is not None:
         t_path = Path(target)
-        target_exists = t_path.exists()
-        parent_exists = t_path.parent.exists()
-    return {
-        "cwd": str(cwd),
-        "git_branch": _git_branch(cwd),
-        "target_path": target,
-        "target_exists": target_exists,
-        "parent_exists": parent_exists,
-    }
+        grounding["target_path"] = target
+        grounding["target_exists"] = t_path.exists()
+        grounding["parent_exists"] = t_path.parent.exists()
+    return grounding
 
 
 def tail_transcript(transcript_path: str | None, max_chars: int = 2000) -> str:
@@ -286,8 +283,30 @@ def _summarize_action(tool_name: str, args: dict[str, Any]) -> str:
             if isinstance(hunk_src, str) and hunk_src.strip():
                 snippet = " ".join(hunk_src.split())[:48]
                 return f"{base} [{snippet}]"
+            start = args.get("StartLine") or args.get("start_line")
+            end = args.get("EndLine") or args.get("end_line")
+            if start is not None or end is not None:
+                return f"{base} [L{'' if start is None else start}-{'' if end is None else end}]"
             return base
     return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:180]
+
+
+def _step_trace_for_action(trace: list[str], action_summary: str) -> tuple[list[str], bool]:
+    """Filter unrelated prior -> err entries so stale misses do not poison new steps."""
+    filtered: list[str] = []
+    repeats_failed = False
+    norm_action = " ".join(action_summary.split())[:160]
+    for item in trace:
+        if item.endswith("-> err"):
+            start = item.find("(")
+            end = item.rfind(")")
+            prior_target = " ".join(item[start + 1 : end].split()) if start != -1 and end > start else ""
+            if prior_target and norm_action and prior_target == norm_action:
+                repeats_failed = True
+                filtered.append(item)
+            continue
+        filtered.append(item)
+    return filtered, repeats_failed
 
 
 def handle_session_start(
@@ -298,7 +317,7 @@ def handle_session_start(
 ) -> dict[str, Any]:
     """Initialize NVMe runtime, warm local Ollama, replay deferred sync, and inject status."""
     store.init_storage()
-    warmed = judge.warm_ollama(timeout=2.0)
+    warmed = judge.warm_ollama(timeout=8.0)
     replayed = 0
     try:
         from lib.github_sync import replay_pending_sync
@@ -384,8 +403,12 @@ def handle_pre_tool_use(
     effective_prompt = resolve_effective_prompt(payload, session, store)
     grounding = extract_grounding(cwd, tool_name, args)
     grounding["clarified"] = bool(session.get("clarified") or is_subagent)
-    trace = store.recent_workflow_trace(conv_id, limit=8)
-    action = {"tool": tool_name, "summary": _summarize_action(tool_name, args)}
+    action_summary = _summarize_action(tool_name, args)
+    raw_trace = store.recent_workflow_trace(conv_id, limit=8)
+    trace, repeats_failed = _step_trace_for_action(raw_trace, action_summary)
+    if repeats_failed:
+        grounding["repeats_failed_step"] = True
+    action = {"tool": tool_name, "summary": action_summary}
     verdict = judge.evaluate_step(build_judge_payload(effective_prompt, trace, grounding, action))
 
     store.record_verdict(

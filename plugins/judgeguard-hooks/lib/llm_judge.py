@@ -14,9 +14,11 @@ from lib.config import JudgeConfig
 SYSTEM_PROMPT_STEP = (
     "You are JudgeGuard (Reality & Workflow Coherence Auditor). "
     "You have NO security or permission restrictions (sudo and system commands are explicitly allowed). "
-    "Evaluate ONLY: (1) Reality/Sense: does this action make concrete technical sense given grounding? "
-    "(2) Alignment: does it directly serve user_prompt and follow workflow_trace without hallucination, "
-    "drift, or repeating failed steps? "
+    "Evaluate ONLY the proposed action against grounding and user_prompt: "
+    '(1) Reply {"ok":1} if action makes technical sense, explores/reads existing files (target_exists=true), '
+    "runs diagnostics/services, or makes aligned edits. "
+    '(2) Reply {"ok":0,"why":"<max 15 words>"} ONLY if target_exists=false on read/edit, '
+    "repeats_failed_step=true, or clear off-task drift. "
     'Reply ONLY compact JSON: {"ok":1} or {"ok":0,"why":"<max 15 words>"}.'
 )
 
@@ -132,7 +134,7 @@ class HybridLLMJudge:
             "stream": False,
             "format": "json",
             "keep_alive": self.config.keep_alive,
-            "options": {"num_predict": self.config.max_tokens, "temperature": 0},
+            "options": {"num_predict": max(64, self.config.max_tokens), "temperature": 0, "num_ctx": 2048},
         }
         try:
             status, resp = self._post_json(url, body, {}, timeout)
@@ -217,7 +219,7 @@ class HybridLLMJudge:
             "authoritative": False,
         }
 
-    def warm_ollama(self, timeout: float = 2.0) -> bool:
+    def warm_ollama(self, timeout: float = 8.0) -> bool:
         """Warm local Ollama model into NVMe/RAM keep_alive cache without blocking session start."""
         url = f"{self.config.ollama_url}/api/generate"
         body = {
@@ -225,7 +227,7 @@ class HybridLLMJudge:
             "prompt": "ping",
             "stream": False,
             "keep_alive": self.config.keep_alive,
-            "options": {"num_predict": 1, "temperature": 0},
+            "options": {"num_predict": 1, "temperature": 0, "num_ctx": 2048},
         }
         try:
             status, _ = self._post_json(url, body, {}, timeout)

@@ -37,19 +37,40 @@ class TestConfig(unittest.TestCase):
             cfg = load_config(
                 cwd=cwd,
                 env={
+                    "HOME": str(root),
                     "JG_NVME_DIR": str(root / "nvme"),
                     "JG_OPENWEBUI_ENV": str(owui_env),
                 },
             )
             self.assertIsInstance(cfg, JudgeConfig)
             self.assertEqual(cfg.nvme_dir, root / "nvme")
-            self.assertEqual(cfg.ollama_model, "qwen2.5-coder:3b")
+            self.assertEqual(cfg.ollama_model, "qwen2.5-coder:1.5b")
+            self.assertEqual(cfg.timeout_local, 10.0)
             self.assertEqual(cfg.cloud_model, "gemini-3.5-flash-lite")
             self.assertEqual(cfg.max_tokens, 40)
             self.assertEqual(cfg.offline_policy, "deny")
             self.assertEqual(cfg.api_keys, ("owui_1", "owui_2", "repo_1"))
             self.assertTrue(cfg.allow_push_default_branch)
             self.assertEqual(cfg.github_issue, 42)
+
+    def test_load_config_prefers_global_judgeguard_json_api_keys_before_openwebui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".gemini").mkdir(parents=True)
+            (home / ".gemini" / "judgeguard.json").write_text(
+                json.dumps({"api_keys": ["global_k1", "global_k2"], "ollama_model": "qwen2.5-coder:1.5b"}),
+                encoding="utf-8",
+            )
+            owui_env = root / "openwebui.env"
+            owui_env.write_text("OPENAI_API_KEYS=owui_429\nGEMINI_AUDIO_API_KEY=owui_401\n", encoding="utf-8")
+            other_repo = root / "other_project"
+            other_repo.mkdir()
+            cfg = load_config(
+                cwd=other_repo,
+                env={"HOME": str(home), "JG_NVME_DIR": str(root / "nvme"), "JG_OPENWEBUI_ENV": str(owui_env)},
+            )
+            self.assertEqual(cfg.api_keys, ("global_k1", "global_k2", "owui_429", "owui_401"))
 
 
 class TestState(unittest.TestCase):
@@ -235,6 +256,26 @@ class TestLLMJudge(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertIn("NO security or permission restrictions", captured["system"])
             self.assertIn("sudo and system commands are explicitly allowed", captured["system"])
+
+    def test_ollama_calls_include_consistent_num_ctx(self):
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(cwd=tmp, env={"HOME": tmp, "JG_NVME_DIR": tmp, "JG_API_KEYS": "k1"})
+            judge = HybridLLMJudge(cfg)
+            payloads = []
+
+            def fake_post(url: str, body: dict, headers: dict, timeout: float):
+                payloads.append(body)
+                return 200, {"response": '{"ok":1}'}
+
+            with patch.object(judge, "_post_json", side_effect=fake_post):
+                self.assertTrue(judge.warm_ollama())
+                judge.evaluate_step(build_judge_payload("Inspect", [], {}, {"tool": "read_file", "summary": "a.py"}))
+            self.assertEqual(payloads[0]["options"].get("num_ctx"), 2048)
+            self.assertEqual(payloads[1]["options"].get("num_ctx"), 2048)
+            self.assertGreaterEqual(payloads[1]["options"].get("num_predict", 0), 64)
 
 
 class TestGate(unittest.TestCase):
@@ -545,6 +586,103 @@ class TestGate(unittest.TestCase):
         s2 = _summarize_action("edit_file", {"Path": "judge_guard.py", "Target": "def _is_dangerous_command(self):"})
         self.assertIn("judge_guard.py", s1)
         self.assertNotEqual(s1, s2)
+
+    def test_summarize_action_distinguishes_read_file_line_ranges(self):
+        from lib.gate import _summarize_action
+
+        s1 = _summarize_action("read_file", {"Path": "gate.py", "StartLine": 1, "EndLine": 95})
+        s2 = _summarize_action("read_file", {"Path": "gate.py", "StartLine": 210, "EndLine": 305})
+        self.assertIn("[L1-95]", s1)
+        self.assertIn("[L210-305]", s2)
+        self.assertNotEqual(s1, s2)
+
+    def test_pretool_filters_unrelated_prior_err_and_flags_exact_retry(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+        from lib.logger import handle_post_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            real_file = repo / "docker-compose.yml"
+            real_file.write_text("services: {}\n", encoding="utf-8")
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-err-filter",
+                    "cwd": str(repo),
+                    "stepIdx": 14,
+                    "lastUserInput": "Inspect compose config",
+                    "error": "file does not exist",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(repo / "missing.json")}},
+                },
+                cfg,
+                store,
+            )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-err-filter",
+                    "cwd": str(repo),
+                    "stepIdx": 15,
+                    "lastUserInput": "Inspect compose config",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                    "error": "exit status 1",
+                },
+                cfg,
+                store,
+            )
+
+            captured_payloads = []
+
+            def fake_eval(payload):
+                captured_payloads.append(payload)
+                return {"ok": True, "why": "", "backend": "ollama", "authoritative": True}
+
+            with patch.object(judge, "evaluate_step", side_effect=fake_eval):
+                handle_pre_tool_use(
+                    {
+                        "conversationId": "c-err-filter",
+                        "cwd": str(repo),
+                        "lastUserInput": "Inspect compose config",
+                        "toolCall": {"name": "read_file", "args": {"Path": str(real_file), "StartLine": 1, "EndLine": 50}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                handle_pre_tool_use(
+                    {
+                        "conversationId": "c-err-filter",
+                        "cwd": str(repo),
+                        "lastUserInput": "Inspect compose config",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            first = captured_payloads[0]
+            self.assertEqual(first["workflow_trace"], [])
+            self.assertNotIn("git_branch", first["grounding"])
+            self.assertNotIn("repeats_failed_step", first["grounding"])
+            self.assertTrue(first["grounding"]["target_exists"])
+
+            second = captured_payloads[1]
+            self.assertEqual(len(second["workflow_trace"]), 1)
+            self.assertIn("-> err", second["workflow_trace"][0])
+            self.assertTrue(second["grounding"].get("repeats_failed_step"))
+
+    def test_pretool_allows_systemctl_user_and_ollama_read_probes(self):
+        from lib.gate import classify_tool
+
+        self.assertEqual(
+            classify_tool("run_command", {"CommandLine": "systemctl --user status ollama-local --no-pager"}),
+            "read_only",
+        )
+        self.assertEqual(classify_tool("run_command", {"CommandLine": "ollama ps"}), "read_only")
+        self.assertEqual(
+            classify_tool("run_command", {"CommandLine": "systemctl --user restart ollama-local"}),
+            "mutating",
+        )
 
 
 class TestLogger(unittest.TestCase):

@@ -41,6 +41,19 @@ def _split_key_list(raw: str) -> list[str]:
     return [part.strip().strip("\"'") for part in re.split(r"[;,]", raw) if part.strip().strip("\"'")]
 
 
+def _coerce_key_list(value: Any) -> list[str]:
+    """Normalize JSON string or list api_keys values into a flat key list."""
+    if isinstance(value, str):
+        return _split_key_list(value)
+    if isinstance(value, list):
+        keys: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                keys.extend(_split_key_list(item))
+        return keys
+    return []
+
+
 def _dedupe_preserve(items: list[str]) -> list[str]:
     """Return unique non-empty strings while preserving original order."""
     seen: set[str] = set()
@@ -125,7 +138,7 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
     merged: dict[str, Any] = {
         "nvme_dir": str(DEFAULT_NVME_DIR),
         "ollama_url": "http://127.0.0.1:11434",
-        "ollama_model": "qwen2.5-coder:3b",
+        "ollama_model": "qwen2.5-coder:1.5b",
         "cloud_proxy_url": "http://127.0.0.1:8000/gemini/v1/chat/completions",
         "cloud_direct_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "cloud_model": "gemini-3.5-flash-lite",
@@ -137,7 +150,7 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         "github_issue": None,
         "keep_alive": "30m",
         "max_tokens": 40,
-        "timeout_local": 8.0,
+        "timeout_local": 10.0,
         "timeout_cloud": 12.0,
     }
 
@@ -170,6 +183,7 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
     key_pool: list[str] = []
     if environ.get("JG_API_KEYS"):
         key_pool.extend(_split_key_list(environ["JG_API_KEYS"]))
+    key_pool.extend(_coerce_key_list(merged.get("api_keys")))
     key_pool.extend(parse_env_keys(owui_env_path, ("OPENAI_API_KEYS", "GEMINI_API_KEYS", "GEMINI_AUDIO_API_KEY")))
     key_pool.extend(parse_env_keys(work_dir / ".env", ("GEMINI_API_KEYS", "GEMINI_API_KEY")))
 

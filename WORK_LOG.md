@@ -423,3 +423,10 @@
 🟡 Starting nastavi
 ✅ Completed Execution: JudgeGuard Reality & Coherence Hooks
 ✅ Completed nastavi
+🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Resource has been exhausted
+🟡 Starting nastavi
+🟡 Starting Fix Ollama models, global Gemini API keys, and judgeguard-hooks bugs
+🛑 Stopped (ERROR): generating and executing: unknown model key MODEL_PLACEHOLDER_M528: model not found
+✅ Completed Fix Ollama models, global Gemini API keys, and judgeguard-hooks bugs
+✅ Completed Final JudgeGuard & Ollama model fixes
+✅ Completed nastavi
