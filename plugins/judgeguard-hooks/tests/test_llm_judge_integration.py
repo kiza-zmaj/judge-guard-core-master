@@ -163,6 +163,113 @@ class TestLiveIntegration(unittest.TestCase):
         self.assertGreaterEqual(verdicts_cnt, 4)
         self.assertGreaterEqual(turns_cnt, 1)
 
+    def test_live_ollama_watchdog_retry_halt_and_unlock(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        state = {"calls": 0, "mode": "recover_on_second"}
+
+        class _MockGeminiHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                state["calls"] += 1
+                if state["mode"] == "recover_on_second" and state["calls"] >= 2:
+                    body = json.dumps({"choices": [{"message": {"content": '{"ok":1}'}}]}).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    body = json.dumps({"error": "gemini-3.5-flash-lite timeout"}).encode("utf-8")
+                    self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _MockGeminiHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+            env_override = {
+                "HOME": str(self.repo),
+                "JG_OPENWEBUI_ENV": str(self.repo / "missing.env"),
+                "JG_JUDGE_MODE": "cloud",
+                "JG_CLOUD_PROXY_URL": proxy_url,
+                "JG_CLOUD_DIRECT_URL": "",
+                "JG_API_KEYS": "live_test_key",
+            }
+            target = self.repo / "live_check.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+
+            # 1) Single failure of gemini-3.5-flash-lite -> live Ollama authorizes 1 retry -> recovers
+            conv_rec = f"sup-live-rec-{os.getpid()}"
+            rec_out = self._run_hook(
+                "PreToolUse",
+                {
+                    "conversationId": conv_rec,
+                    "cwd": str(self.repo),
+                    "lastUserInput": "Read live_check.py",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+                },
+                extra_env=env_override,
+            )
+            self.assertEqual(rec_out, {"decision": "allow"})
+            self.assertEqual(state["calls"], 2)
+
+            # 2) Two failures -> live Ollama supervisor halts & locks all tools until user resolves
+            state["calls"] = 0
+            state["mode"] = "always_fail"
+            conv_halt = f"sup-live-halt-{os.getpid()}"
+            halt_out = self._run_hook(
+                "PreToolUse",
+                {
+                    "conversationId": conv_halt,
+                    "cwd": str(self.repo),
+                    "lastUserInput": "Read live_check.py",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+                },
+                extra_env=env_override,
+            )
+            self.assertEqual(halt_out["decision"], "deny")
+            self.assertIn("[JudgeGuard HARD HALT]", halt_out["reason"])
+            self.assertEqual(state["calls"], 2)
+
+            # Subsequent downstream call stays locked without hitting cloud
+            blocked = self._run_hook(
+                "PreToolUse",
+                {
+                    "conversationId": conv_halt,
+                    "cwd": str(self.repo),
+                    "lastUserInput": "nastavi",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+                },
+                extra_env=env_override,
+            )
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("[JudgeGuard HARD HALT]", blocked["reason"])
+            self.assertEqual(state["calls"], 2)
+
+            # User resolves -> unlocked cleanly
+            state["mode"] = "recover_on_second"
+            state["calls"] = 10
+            unblocked = self._run_hook(
+                "PreToolUse",
+                {
+                    "conversationId": conv_halt,
+                    "cwd": str(self.repo),
+                    "lastUserInput": "Issue resolved, please resume checking live_check.py",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+                },
+                extra_env=env_override,
+            )
+            self.assertEqual(unblocked, {"decision": "allow"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
