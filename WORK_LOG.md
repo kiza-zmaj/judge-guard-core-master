@@ -430,3 +430,12 @@
 ✅ Completed Fix Ollama models, global Gemini API keys, and judgeguard-hooks bugs
 ✅ Completed Final JudgeGuard & Ollama model fixes
 ✅ Completed nastavi
+🟡 Starting @[Quote] namesti da bude i da radi samo to i nista drugo sto je bilo nikakve grane i nikak
+🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
+🛑 Tool Error (read_file): invalid line range: StartLine 230 is greater than EndLine 100
+🛑 Tool Error (read_file): invalid line range: StartLine 220 is greater than EndLine 120
+🟡 Starting ## Goal Centralize hook execution by migrating `Anti-Hallucination Guardian` logic into `j
+🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
+🟡 Starting nastavi
+✅ Completed Centralize HookGuardian into judgeguard-hooks
+✅ Completed nastavi

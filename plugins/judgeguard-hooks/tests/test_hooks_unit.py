@@ -473,6 +473,7 @@ class TestGate(unittest.TestCase):
     def test_reality_drift_returns_deny_not_ask(self):
         from unittest.mock import patch
         from lib.gate import handle_pre_tool_use, handle_session_start, tail_transcript
+        from lib.logger import handle_post_tool_use
 
         with tempfile.TemporaryDirectory() as tmp:
             repo, cfg, store, judge = self._setup_env(tmp)
@@ -484,6 +485,19 @@ class TestGate(unittest.TestCase):
             tx.write_text('{"content":"line1"}\n{"content":"final summary"}\n', encoding="utf-8")
             self.assertIn("final summary", tail_transcript(str(tx)))
 
+            foo_file = repo / "foo.py"
+            foo_file.write_text("x = 1\n", encoding="utf-8")
+            handle_post_tool_use(
+                {
+                    "conversationId": "c6",
+                    "cwd": str(repo),
+                    "lastUserInput": "Fix auth",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(foo_file)}},
+                },
+                cfg,
+                store,
+            )
+
             st = store.load_session("c6")
             st["clarified"] = True
             store.save_session("c6", st)
@@ -493,7 +507,7 @@ class TestGate(unittest.TestCase):
                         "conversationId": "c6",
                         "cwd": str(repo),
                         "lastUserInput": "Fix auth",
-                        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "foo.py")}},
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(foo_file)}},
                     },
                     cfg,
                     store,
@@ -538,9 +552,12 @@ class TestGate(unittest.TestCase):
     def test_serbian_continuation_directives_preserve_clarified_state(self):
         from unittest.mock import patch
         from lib.gate import handle_pre_invocation, handle_pre_tool_use
+        from lib.logger import handle_post_tool_use
 
         with tempfile.TemporaryDirectory() as tmp:
             repo, cfg, store, judge = self._setup_env(tmp)
+            target_file = repo / "a.py"
+            target_file.write_text("x = 0\n", encoding="utf-8")
             handle_pre_invocation(
                 {"conversationId": "c-cont", "cwd": str(repo), "lastUserInput": "Implement feature X", "invocationNum": 1},
                 cfg,
@@ -557,6 +574,16 @@ class TestGate(unittest.TestCase):
                 store,
                 judge,
             )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-cont",
+                    "cwd": str(repo),
+                    "lastUserInput": "Implement feature X",
+                    "toolCall": {"name": "read_file", "args": {"Path": str(target_file)}},
+                },
+                cfg,
+                store,
+            )
             for phrase in ("nemoj da zaustavljas zadakat???! zavrsi ga", "zavrsi sve end to end"):
                 inv = handle_pre_invocation(
                     {"conversationId": "c-cont", "cwd": str(repo), "lastUserInput": phrase, "invocationNum": 6},
@@ -571,7 +598,7 @@ class TestGate(unittest.TestCase):
                             "conversationId": "c-cont",
                             "cwd": str(repo),
                             "lastUserInput": phrase,
-                            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "a.py"), "Target": "x"}},
+                            "toolCall": {"name": "edit_file", "args": {"Path": str(target_file), "Target": "x"}},
                         },
                         cfg,
                         store,
@@ -1024,6 +1051,314 @@ class TestGitHubSync(unittest.TestCase):
             self.assertEqual(res, {})
             ev.assert_not_called()
             self.assertEqual(self._git(repo, "rev-parse", "HEAD"), before_sha)
+
+
+class TestGuardianBridge(unittest.TestCase):
+    def _guardian_available(self) -> bool:
+        from lib.guardian_bridge import resolve_guardian_hooks_dir
+
+        return (resolve_guardian_hooks_dir() / "hook_guardian.py").is_file()
+
+    def test_sys_path_import_and_missing_dir_fallback(self):
+        import os
+        import sys
+        from unittest.mock import patch
+        from lib.guardian_bridge import load_hook_guardian_module, resolve_guardian_hooks_dir, validate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = Path(tmp) / "no_guardian_here"
+            self.assertIsNone(load_hook_guardian_module(hooks_dir=missing_dir))
+            self.assertEqual(
+                validate("SessionStart", {"conversationId": "g-miss"}, hooks_dir=missing_dir),
+                {},
+            )
+
+            sample_hooks = Path(tmp) / "custom_hooks"
+            sample_hooks.mkdir()
+            (sample_hooks / "hook_guardian.py").write_text(
+                "def is_catastrophic_command(cmd):\n"
+                "    return 'rm -rf /' in cmd\n"
+                "class HookGuardian:\n"
+                "    def handle(self, payload):\n"
+                "        return {'injectSteps': [{'systemMessage': {'systemMessage': '[Custom Guardian ' + payload.get('hookEventName', '') + ']'}}]}\n",
+                encoding="utf-8",
+            )
+            saved_sys_path = list(sys.path)
+            saved_mod = sys.modules.get("hook_guardian")
+            try:
+                sys.modules.pop("hook_guardian", None)
+                with patch.dict(os.environ, {"JG_GUARDIAN_HOOKS_DIR": str(sample_hooks)}):
+                    mod = load_hook_guardian_module()
+                    self.assertIsNotNone(mod)
+                    self.assertIn(str(sample_hooks), sys.path)
+                    res = validate("SessionStart", {"conversationId": "g-custom"})
+                    self.assertEqual(
+                        res["injectSteps"][0]["systemMessage"]["systemMessage"],
+                        "[Custom Guardian SessionStart]",
+                    )
+            finally:
+                sys.path[:] = saved_sys_path
+                sys.modules.pop("hook_guardian", None)
+                if saved_mod is not None:
+                    sys.modules["hook_guardian"] = saved_mod
+
+        if self._guardian_available():
+            hooks_dir = resolve_guardian_hooks_dir()
+            mod = load_hook_guardian_module(hooks_dir=hooks_dir)
+            self.assertIsNotNone(mod)
+            self.assertTrue(hasattr(mod, "HookGuardian"))
+
+    def test_guardian_read_before_edit_missing_path_and_sudo_bypass(self):
+        if not self._guardian_available():
+            self.skipTest("Installed judge-guard plugin not present")
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("g-pre")
+            st["clarified"] = True
+            store.save_session("g-pre", st)
+            judge = HybridLLMJudge(cfg)
+
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "ollama", "authoritative": True}) as ev:
+                missing_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "missing.py")}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(missing_res["decision"], "deny")
+                self.assertIn("non-existent path", missing_res["reason"])
+                ev.assert_not_called()
+
+                target = repo / "app.py"
+                target.write_text("x = 1\n", encoding="utf-8")
+                unread_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(target)}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(unread_res["decision"], "deny")
+                self.assertIn("have not read", unread_res["reason"])
+                ev.assert_not_called()
+
+                handle_post_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+                    },
+                    cfg,
+                    store,
+                )
+                read_res = handle_pre_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(target)}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(read_res, {"decision": "allow"})
+                self.assertEqual(ev.call_count, 1)
+
+                sudo_ok = handle_pre_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo systemctl status ollama"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(sudo_ok, {"decision": "allow"})
+                self.assertEqual(ev.call_count, 2)
+
+                sudo_rm = handle_pre_tool_use(
+                    {
+                        "conversationId": "g-pre",
+                        "cwd": str(repo),
+                        "lastUserInput": "Edit config module",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo rm -rf /"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(sudo_rm["decision"], "deny")
+                self.assertIn("Destructive shell pattern blocked", sudo_rm["reason"])
+                self.assertEqual(ev.call_count, 2)
+
+    def test_guardian_session_compass_loop_breaker_and_stop_verification(self):
+        if not self._guardian_available():
+            self.skipTest("Installed judge-guard plugin not present")
+        from unittest.mock import patch
+        from lib.gate import handle_pre_invocation, handle_session_start
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+
+            with patch.object(judge, "warm_ollama", return_value=True):
+                start_res = handle_session_start({"conversationId": "g-flow", "cwd": str(repo)}, cfg, store, judge)
+            msgs = [s["systemMessage"]["systemMessage"] for s in start_res["injectSteps"]]
+            self.assertTrue(any("<JUDGEGUARD_NVME>" in m for m in msgs))
+            self.assertTrue(any("Anti-Hallucination Anchor" in m for m in msgs))
+
+            inv0 = handle_pre_invocation(
+                {"conversationId": "g-flow", "cwd": str(repo), "lastUserInput": "Update handler", "invocationNum": 0},
+                cfg,
+                store,
+            )
+            inv_msgs = [s["systemMessage"]["systemMessage"] for s in inv0["injectSteps"]]
+            self.assertTrue(any("<PRE_TASK_GATE>" in m for m in inv_msgs))
+            self.assertTrue(any("Direction Compass" in m for m in inv_msgs))
+
+            st = store.load_session("g-flow")
+            st["clarified"] = True
+            store.save_session("g-flow", st)
+
+            for idx in (1, 2):
+                handle_post_tool_use(
+                    {
+                        "conversationId": "g-flow",
+                        "cwd": str(repo),
+                        "stepIdx": idx,
+                        "lastUserInput": "Update handler",
+                        "error": "edit target not found",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "mod.py")}},
+                    },
+                    cfg,
+                    store,
+                )
+
+            loop_inv = handle_pre_invocation(
+                {"conversationId": "g-flow", "cwd": str(repo), "lastUserInput": "Update handler", "invocationNum": 1},
+                cfg,
+                store,
+            )
+            loop_msgs = [s["systemMessage"]["systemMessage"] for s in loop_inv.get("injectSteps", [])]
+            self.assertTrue(any("Loop Breaker" in m for m in loop_msgs))
+
+            (repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+            handle_post_tool_use(
+                {
+                    "conversationId": "g-flow",
+                    "cwd": str(repo),
+                    "stepIdx": 3,
+                    "lastUserInput": "Update handler",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo / "mod.py")}},
+                },
+                cfg,
+                store,
+            )
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}) as ev:
+                stop_blocked = handle_stop(
+                    {
+                        "conversationId": "g-flow",
+                        "cwd": str(repo),
+                        "executionNum": 0,
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "lastUserInput": "Update handler",
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(stop_blocked["decision"], "continue")
+                self.assertIn("Verification Reminder", stop_blocked["reason"])
+                ev.assert_not_called()
+
+                handle_post_tool_use(
+                    {
+                        "conversationId": "g-flow",
+                        "cwd": str(repo),
+                        "stepIdx": 4,
+                        "lastUserInput": "Update handler",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+                    },
+                    cfg,
+                    store,
+                )
+                st2 = store.load_session("g-flow")
+                st2["continuation_count"] = 0
+                store.save_session("g-flow", st2)
+                stop_ok = handle_stop(
+                    {
+                        "conversationId": "g-flow",
+                        "cwd": str(repo),
+                        "executionNum": 1,
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                        "lastUserInput": "Update handler",
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(stop_ok, {})
+                ev.assert_called_once()
+
+    def test_live_plugin_data_routes_telemetry_to_judge_guard_sidecar(self):
+        import os
+        from unittest.mock import patch
+        from lib.config import DEFAULT_NVME_DIR
+        from lib.guardian_bridge import _isolated_guardian_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_data = Path(tmp) / "app_data"
+            hooks_pdata = app_data / "plugin_data" / "judgeguard-hooks"
+            cfg = load_config(cwd=Path(tmp), env={"JG_NVME_DIR": str(DEFAULT_NVME_DIR)})
+            with patch.dict(
+                os.environ,
+                {
+                    "PLUGIN_DATA": str(hooks_pdata),
+                    "ANTIGRAVITY_APP_DATA_DIR": str(app_data),
+                },
+                clear=False,
+            ):
+                os.environ.pop("JUDGEGUARD_TELEMETRY_DIR", None)
+                with _isolated_guardian_env(cfg):
+                    self.assertEqual(
+                        os.environ.get("JUDGEGUARD_TELEMETRY_DIR"),
+                        str(app_data / "plugin_data" / "judge-guard"),
+                    )
 
 
 if __name__ == "__main__":
