@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JudgeGuard Live Guardian</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--background, #0e1117);
+      --fg: var(--foreground, #e6edf3);
+      --muted: var(--muted-foreground, #8b949e);
+      --card: var(--card, #161b22);
+      --card-2: rgba(255, 255, 255, 0.03);
+      --border: var(--border, #2b3240);
+      --accent: var(--primary, #3b82f6);
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --info: #38bdf8;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: var(--font-family, system-ui, -apple-system, sans-serif);
+      font-size: 12.5px;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .title-row { display: flex; align-items: center; gap: 8px; }
+    h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+      border: 1px solid rgba(16, 185, 129, 0.4); color: var(--ok);
+      background: rgba(16, 185, 129, 0.08);
+      white-space: nowrap;
+    }
+    .live-pill.offline {
+      border-color: rgba(245, 158, 11, 0.45); color: var(--warn);
+      background: rgba(245, 158, 11, 0.08);
+    }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+      box-shadow: 0 0 0 0 currentColor;
+    }
+    .dot.pulse { animation: pulse 1.8s infinite; }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+      70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+
+    .tabs {
+      display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px;
+    }
+    .tab-btn {
+      padding: 6px 12px; border-radius: 7px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--card); border-color: var(--border); color: var(--fg);
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .card-title {
+      font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+
+    .kpis {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+    }
+    @media (max-width: 520px) {
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; display: flex; flex-direction: column; gap: 2px;
+    }
+    .kpi .val { font-size: 18px; font-weight: 700; line-height: 1.2; }
+    .kpi .lbl { font-size: 10.5px; color: var(--muted); }
+    .kpi.warn { border-color: rgba(245, 158, 11, 0.5); }
+    .kpi.warn .val { color: var(--warn); }
+    .kpi.danger { border-color: rgba(239, 68, 68, 0.5); }
+    .kpi.danger .val { color: var(--err); }
+    .kpi.ok .val { color: var(--ok); }
+    .kpi.info .val { color: var(--info); }
+
+    .compass-box {
+      padding: 9px 11px; border-radius: 8px;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      background: rgba(56, 189, 248, 0.06);
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .compass-goal { font-size: 12.5px; font-weight: 500; word-break: break-word; }
+    .meta-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+      border: 1px solid var(--border); color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { border-color: rgba(16, 185, 129, 0.45); color: var(--ok); }
+    .badge.warn { border-color: rgba(245, 158, 11, 0.5); color: var(--warn); }
+    .badge.err { border-color: rgba(239, 68, 68, 0.5); color: var(--err); }
+    .badge.info { border-color: rgba(56, 189, 248, 0.45); color: var(--info); }
+    .badge.purple { border-color: rgba(168, 85, 247, 0.5); color: var(--purple); }
+
+    .controls-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .chip {
+      padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); font-size: 11px; cursor: pointer;
+    }
+    .chip.active {
+      background: rgba(59, 130, 246, 0.14); border-color: var(--accent); color: var(--fg); font-weight: 600;
+    }
+
+    .feed {
+      display: flex; flex-direction: column; gap: 7px;
+      max-height: 360px; overflow-y: auto; padding-right: 2px;
+    }
+    .ev {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      background: var(--card-2); display: flex; flex-direction: column; gap: 4px;
+    }
+    .ev.outcome-DENY, .ev.outcome-STOP_CONTINUE, .ev.outcome-LOOP_BREAKER {
+      border-left: 3px solid var(--err);
+      background: rgba(239, 68, 68, 0.05);
+    }
+    .ev.outcome-COMPASS, .ev.outcome-ANCHOR {
+      border-left: 3px solid var(--info);
+      background: rgba(56, 189, 248, 0.05);
+    }
+    .ev.outcome-VERIFY_CLEARED, .ev.outcome-ALLOW {
+      border-left: 3px solid var(--ok);
+    }
+    .ev.outcome-TRACK_EDIT {
+      border-left: 3px solid var(--warn);
+    }
+    .ev-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .ev-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ev-time { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .ev-summary { font-size: 12px; font-weight: 500; word-break: break-word; }
+    .ev-detail {
+      font-size: 11px; color: var(--muted); word-break: break-word;
+      padding: 5px 7px; border-radius: 6px; background: rgba(0, 0, 0, 0.18);
+    }
+
+    .file-list {
+      display: flex; flex-wrap: wrap; gap: 5px; max-height: 110px; overflow-y: auto;
+    }
+    .file-pill {
+      font-size: 11px; padding: 2px 7px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--card-2);
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .file-pill.unverified {
+      border-color: rgba(245, 158, 11, 0.55); color: var(--warn);
+      background: rgba(245, 158, 11, 0.08);
+    }
+
+    label { font-size: 11.5px; font-weight: 500; color: var(--fg); display: block; margin-bottom: 4px; }
+    input, select {
+      width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--fg); font-size: 12.5px; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    button {
+      padding: 7px 11px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--card); color: var(--fg); cursor: pointer;
+      font-size: 12px; font-weight: 500; white-space: nowrap;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .status { font-size: 11.5px; color: var(--muted); min-height: 16px; }
+    .status.err { color: var(--err); }
+    .status.ok { color: var(--ok); }
+    .hint { font-size: 11px; color: var(--muted); }
+    .hidden { display: none !important; }
+    .model-meta {
+      font-size: 11px; color: var(--muted); padding: 6px 8px;
+      border-radius: 6px; border: 1px dashed var(--border);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title-row">
+          <h1>JudgeGuard Live Guardian</h1>
+          <span id="live-pill" class="live-pill offline"><span id="live-dot" class="dot"></span><span id="live-label">Connecting...</span></span>
+        </div>
+        <div class="sub">Real-time anti-hallucination tracking, Read-Before-Edit grounding, and directional compass steering.</div>
+      </div>
+      <div class="meta-row">
+        <span id="header-model-badge" class="badge">Model: none</span>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button id="tab-monitor" class="tab-btn active" type="button">Live Monitor</button>
+      <button id="tab-models" class="tab-btn" type="button">API &amp; Models</button>
+    </div>
+
+    <!-- TAB 1: LIVE MONITOR -->
+    <div id="panel-monitor" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card">
+        <div class="card-title">
+          <span>Active Direction Compass</span>
+          <select id="session-select" style="width:auto; max-width:250px; padding:3px 7px; font-size:11px;"></select>
+        </div>
+        <div class="compass-box">
+          <div id="compass-goal" class="compass-goal">Waiting for session hook event...</div>
+          <div class="meta-row">
+            <span id="compass-session-badge" class="badge info">Session: -</span>
+            <span id="compass-agent-model" class="badge">Agent: -</span>
+            <span id="compass-updated" class="badge">Updated: -</span>
+          </div>
+        </div>
+        <div class="kpis">
+          <div class="kpi ok">
+            <div id="kpi-read" class="val">0</div>
+            <div class="lbl">Grounded Reads</div>
+          </div>
+          <div id="kpi-unverified-box" class="kpi">
+            <div id="kpi-unverified" class="val">0</div>
+            <div class="lbl">Unverified Edits</div>
+          </div>
+          <div id="kpi-denied-box" class="kpi">
+            <div id="kpi-denied" class="val">0</div>
+            <div class="lbl">Blocked (Deny)</div>
+          </div>
+          <div class="kpi info">
+            <div id="kpi-steered" class="val">0</div>
+            <div class="lbl">Steered &amp; Anchored</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Tracking &amp; Steering Feed</span>
+          <div class="controls-row">
+            <button id="scope-active" class="chip active" type="button">Active Session</button>
+            <button id="scope-all" class="chip" type="button">All Sessions</button>
+          </div>
+        </div>
+        <div class="controls-row">
+          <button class="chip filter-chip active" data-filter="" type="button">All</button>
+          <button class="chip filter-chip" data-filter="steered" type="button">Steered &amp; Blocked</button>
+          <button class="chip filter-chip" data-filter="edits" type="button">Edits &amp; Tests</button>
+          <button class="chip filter-chip" data-filter="reads" type="button">Reads</button>
+          <button id="refresh-btn" type="button" style="margin-left:auto; padding:4px 9px; font-size:11px;">Refresh</button>
+        </div>
+        <div id="event-feed" class="feed">
+          <div class="hint">No hook events recorded yet. Every tool call and model turn updates this feed live.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Grounding &amp; Verification State</span>
+          <span id="streak-badge" class="badge">Error Streaks: 0</span>
+        </div>
+        <div>
+          <div class="hint" style="margin-bottom:4px;">Unverified Edits (Stop Gate watches until checks run):</div>
+          <div id="unverified-list" class="file-list"><span class="hint">Clean — no unverified edits.</span></div>
+        </div>
+        <div>
+          <div class="hint" style="margin-bottom:4px;">Grounded Session Files (Read-Before-Edit approved):</div>
+          <div id="read-list" class="file-list"><span class="hint">None recorded yet.</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Test Action Guardrail (Offline Sandbox)</span></div>
+        <div class="row">
+          <input id="eval-action" type="text" placeholder="Command or action (e.g. pytest -v, order pizza, rm -rf /)...">
+          <input id="eval-path" type="text" placeholder="Optional target file path..." style="max-width:200px;">
+          <button id="eval-btn" type="button" style="flex:0 0 auto;">Check</button>
+        </div>
+        <div id="eval-result" class="status"></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: API & MODELS -->
+    <div id="panel-models" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="card">
+        <div class="row" style="justify-content: space-between;">
+          <span id="key-badge" class="badge">No key saved</span>
+          <span id="active-badge" class="badge">Model: none</span>
+        </div>
+
+        <div>
+          <label for="provider">Provider</label>
+          <select id="provider">
+            <option value="gemini">Google Gemini</option>
+            <option value="openai">OpenAI</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="custom">Custom (OpenAI-compatible)</option>
+          </select>
+        </div>
+
+        <div id="custom-url-group" class="hidden">
+          <label for="base-url">Custom Base URL</label>
+          <input id="base-url" type="url" placeholder="https://api.example.com/v1">
+        </div>
+
+        <div>
+          <label for="api-key">API Key <span id="masked-hint" class="hint"></span></label>
+          <div class="row">
+            <input id="api-key" type="password" autocomplete="off" placeholder="Paste API key to load models...">
+            <button id="load-btn" type="button" style="flex: 0 0 auto;">Load Models</button>
+          </div>
+          <div class="hint" style="margin-top: 4px;">Keys are stored locally in plugin data (mode 0600) and never returned in full.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div>
+          <label for="model-filter">Filter Models</label>
+          <input id="model-filter" type="text" placeholder="Search model name (e.g. flash, pro, gpt, claude)..." disabled>
+        </div>
+
+        <div>
+          <label for="model-select">Available Models (<span id="model-count">0</span>)</label>
+          <select id="model-select" disabled>
+            <option value="">Enter API key above to load models...</option>
+          </select>
+        </div>
+
+        <div id="model-meta" class="model-meta hidden"></div>
+
+        <div class="row">
+          <button id="save-btn" class="primary" type="button">Save Key &amp; Model</button>
+          <button id="clear-btn" type="button" style="flex: 0 0 auto;">Clear Key</button>
+        </div>
+
+        <div id="status" class="status" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const token = qs.get('token') || '';
+    const $ = (id) => document.getElementById(id);
+
+    const state = {
+      config: null,
+      models: [],
+      debounceTimer: null,
+      telemetry: null,
+      selectedConversationId: '',
+      scope: 'active',
+      outcomeFilter: '',
+      eventSource: null,
+      fallbackTimer: null,
+    };
+
+    async function api(path, method = 'GET', body = null) {
+      const headers = {};
+      if (token) headers['X-Sidecar-Token'] = token;
+      const opts = { method, headers };
+      if (body !== null) {
+        headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function setLiveStatus(online, label) {
+      const pill = $('live-pill');
+      const dot = $('live-dot');
+      pill.className = 'live-pill' + (online ? '' : ' offline');
+      dot.className = 'dot' + (online ? ' pulse' : '');
+      $('live-label').textContent = label;
+    }
+
+    function badgeClassForOutcome(outcome) {
+      if (['DENY', 'STOP_CONTINUE', 'LOOP_BREAKER', 'ERROR_STREAK'].includes(outcome)) return 'err';
+      if (['COMPASS', 'ANCHOR'].includes(outcome)) return 'info';
+      if (['VERIFY_CLEARED', 'ALLOW', 'STOP_ALLOW'].includes(outcome)) return 'ok';
+      if (['TRACK_EDIT', 'TRACK_WRITE'].includes(outcome)) return 'warn';
+      if (['TRACK_READ'].includes(outcome)) return 'purple';
+      return '';
+    }
+
+    function formatTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    function renderTelemetry(data) {
+      if (!data) return;
+      state.telemetry = data;
+      if (data.config) applyConfigUI(data.config);
+
+      const sessSelect = $('session-select');
+      const prevConv = state.selectedConversationId || data.activeConversationId || '';
+      sessSelect.innerHTML = '';
+      for (const s of data.sessions || []) {
+        const opt = document.createElement('option');
+        opt.value = s.conversationId;
+        const shortId = s.conversationId.slice(0, 8);
+        const labelGoal = s.goal ? s.goal.slice(0, 26) : (s.lastOutcome || 'session');
+        opt.textContent = `${shortId} · ${labelGoal}`;
+        if (s.conversationId === prevConv) opt.selected = true;
+        sessSelect.appendChild(opt);
+      }
+
+      const active = data.activeSession;
+      $('compass-goal').textContent = active?.goal || 'No active user goal recorded yet for this session.';
+      $('compass-session-badge').textContent = active ? `Session: ${active.conversationId.slice(0, 8)}` : 'Session: -';
+      $('compass-agent-model').textContent = `Agent: ${active?.modelName || '-'}`;
+      $('compass-updated').textContent = `Updated: ${formatTime(active?.lastEventAt || data.updatedAt)}`;
+
+      const totals = data.totals || {};
+      $('kpi-read').textContent = String(totals.readFilesCount || 0);
+      $('kpi-unverified').textContent = String(totals.unverifiedCount || 0);
+      $('kpi-denied').textContent = String(totals.deniedCount || 0);
+      $('kpi-steered').textContent = String(totals.steeredCount || 0);
+
+      $('kpi-unverified-box').className = 'kpi' + ((totals.unverifiedCount || 0) > 0 ? ' warn' : ' ok');
+      $('kpi-denied-box').className = 'kpi' + ((totals.deniedCount || 0) > 0 ? ' danger' : '');
+
+      const streakCount = totals.activeErrorStreaks || 0;
+      const streakBadge = $('streak-badge');
+      streakBadge.textContent = `Error Streaks: ${streakCount}`;
+      streakBadge.className = 'badge' + (streakCount > 0 ? ' err' : ' ok');
+
+      const unvEl = $('unverified-list');
+      unvEl.innerHTML = '';
+      const unverified = active?.modifiedUnverified || [];
+      if (!unverified.length) {
+        const span = document.createElement('span');
+        span.className = 'hint';
+        span.textContent = 'Clean — no unverified edits waiting for checks.';
+        unvEl.appendChild(span);
+      } else {
+        for (const f of unverified) {
+          const pill = document.createElement('span');
+          pill.className = 'file-pill unverified';
+          pill.title = f.path;
+          pill.textContent = f.name || f.path;
+          unvEl.appendChild(pill);
+        }
+      }
+
+      const readEl = $('read-list');
+      readEl.innerHTML = '';
+      const readFiles = active?.readFiles || [];
+      if (!readFiles.length) {
+        const span = document.createElement('span');
+        span.className = 'hint';
+        span.textContent = 'No grounded reads recorded in this session yet.';
+        readEl.appendChild(span);
+      } else {
+        for (const f of readFiles.slice().reverse()) {
+          const pill = document.createElement('span');
+          pill.className = 'file-pill';
+          pill.title = f.path;
+          pill.textContent = f.name || f.path;
+          readEl.appendChild(pill);
+        }
+      }
+
+      const feedEl = $('event-feed');
+      feedEl.innerHTML = '';
+      const events = data.events || [];
+      if (!events.length) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.textContent = 'No matching hook events yet.';
+        feedEl.appendChild(empty);
+        return;
+      }
+
+      for (const ev of events) {
+        const card = document.createElement('div');
+        card.className = `ev outcome-${ev.outcome || 'PASS'}`;
+
+        const top = document.createElement('div');
+        top.className = 'ev-top';
+
+        const left = document.createElement('div');
+        left.className = 'ev-left';
+
+        const outBadge = document.createElement('span');
+        outBadge.className = `badge ${badgeClassForOutcome(ev.outcome)}`;
+        outBadge.textContent = ev.outcome || 'EVENT';
+        left.appendChild(outBadge);
+
+        const hookBadge = document.createElement('span');
+        hookBadge.className = 'badge';
+        hookBadge.textContent = ev.hookEvent || '-';
+        left.appendChild(hookBadge);
+
+        if (ev.toolName) {
+          const toolBadge = document.createElement('span');
+          toolBadge.className = 'badge';
+          toolBadge.textContent = ev.toolName;
+          left.appendChild(toolBadge);
+        }
+
+        if (ev.driftScore !== null && ev.driftScore !== undefined) {
+          const dBadge = document.createElement('span');
+          dBadge.className = 'badge' + (ev.driftScore >= 0.4 ? ' err' : '');
+          dBadge.textContent = `drift=${Number(ev.driftScore).toFixed(2)}`;
+          left.appendChild(dBadge);
+        }
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'ev-time';
+        timeEl.textContent = formatTime(ev.ts);
+
+        top.appendChild(left);
+        top.appendChild(timeEl);
+        card.appendChild(top);
+
+        const sum = document.createElement('div');
+        sum.className = 'ev-summary';
+        sum.textContent = ev.summary || '';
+        card.appendChild(sum);
+
+        const detailText = ev.reason || ev.guidance || (ev.target && ev.target.length > 40 ? ev.target : '');
+        if (detailText) {
+          const det = document.createElement('div');
+          det.className = 'ev-detail';
+          det.textContent = detailText;
+          card.appendChild(det);
+        }
+
+        feedEl.appendChild(card);
+      }
+    }
+
+    function buildTelemetryQuery() {
+      const p = new URLSearchParams();
+      if (state.selectedConversationId) p.set('conversationId', state.selectedConversationId);
+      if (state.scope) p.set('scope', state.scope);
+      if (state.outcomeFilter) p.set('outcome', state.outcomeFilter);
+      p.set('limit', '120');
+      return p.toString();
+    }
+
+    async function fetchTelemetryOnce() {
+      try {
+        const data = await api(`/api/telemetry?${buildTelemetryQuery()}`);
+        renderTelemetry(data);
+      } catch (err) {
+        setLiveStatus(false, 'Error loading telemetry');
+      }
+    }
+
+    function connectSSE() {
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      if (typeof EventSource === 'undefined') {
+        setLiveStatus(true, 'Polling (1.5s)');
+        clearInterval(state.fallbackTimer);
+        state.fallbackTimer = setInterval(fetchTelemetryOnce, 1500);
+        return;
+      }
+      const es = new EventSource(`/api/events?${buildTelemetryQuery()}`);
+      state.eventSource = es;
+
+      es.addEventListener('open', () => {
+        setLiveStatus(true, 'LIVE · SSE');
+      });
+      es.addEventListener('snapshot', (e) => {
+        setLiveStatus(true, 'LIVE · SSE');
+        try { renderTelemetry(JSON.parse(e.data)); } catch { /* ignore */ }
+      });
+      es.addEventListener('update', (e) => {
+        setLiveStatus(true, 'LIVE · SSE');
+        try { renderTelemetry(JSON.parse(e.data)); } catch { /* ignore */ }
+      });
+      es.onerror = () => {
+        setLiveStatus(false, 'Reconnecting...');
+      };
+    }
+
+    function switchTab(tab) {
+      const isMonitor = tab === 'monitor';
+      $('panel-monitor').classList.toggle('hidden', !isMonitor);
+      $('panel-models').classList.toggle('hidden', isMonitor);
+      $('tab-monitor').classList.toggle('active', isMonitor);
+      $('tab-models').classList.toggle('active', !isMonitor);
+    }
+
+    $('tab-monitor').addEventListener('click', () => switchTab('monitor'));
+    $('tab-models').addEventListener('click', () => switchTab('models'));
+
+    $('session-select').addEventListener('change', () => {
+      state.selectedConversationId = $('session-select').value;
+      connectSSE();
+    });
+
+    $('scope-active').addEventListener('click', () => {
+      state.scope = 'active';
+      $('scope-active').classList.add('active');
+      $('scope-all').classList.remove('active');
+      connectSSE();
+    });
+
+    $('scope-all').addEventListener('click', () => {
+      state.scope = 'all';
+      $('scope-all').classList.add('active');
+      $('scope-active').classList.remove('active');
+      connectSSE();
+    });
+
+    document.querySelectorAll('.filter-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-chip').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.outcomeFilter = btn.dataset.filter || '';
+        connectSSE();
+      });
+    });
+
+    $('refresh-btn').addEventListener('click', fetchTelemetryOnce);
+
+    $('eval-btn').addEventListener('click', async () => {
+      const action = $('eval-action').value.trim();
+      const targetPath = $('eval-path').value.trim();
+      const resEl = $('eval-result');
+      if (!action && !targetPath) {
+        resEl.textContent = 'Enter a command, action, or target file path to evaluate.';
+        resEl.className = 'status err';
+        return;
+      }
+      try {
+        const res = await api('/api/evaluate', 'POST', {
+          action,
+          targetPath,
+          conversationId: state.selectedConversationId,
+        });
+        resEl.textContent = `${res.decision.toUpperCase()} (risk=${res.riskLevel}, drift=${Number(res.driftScore).toFixed(2)}): ${res.reason}`;
+        resEl.className = 'status ' + (res.approved ? 'ok' : 'err');
+      } catch (err) {
+        resEl.textContent = err.message;
+        resEl.className = 'status err';
+      }
+    });
+
+    // --- API Key & Model Picker logic ---
+    function setStatus(msg, kind = '') {
+      const el = $('status');
+      el.textContent = msg;
+      el.className = 'status' + (kind ? ' ' + kind : '');
+    }
+
+    function renderModels() {
+      const filter = $('model-filter').value.trim().toLowerCase();
+      const select = $('model-select');
+      const prev = select.value || state.config?.model || '';
+      const list = state.models.filter((m) =>
+        !filter || m.id.toLowerCase().includes(filter) || (m.displayName || '').toLowerCase().includes(filter)
+      );
+      $('model-count').textContent = String(list.length);
+      select.innerHTML = '';
+      if (!list.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = state.models.length ? 'No models match filter' : 'Enter API key above to load models...';
+        select.appendChild(opt);
+        select.disabled = true;
+        $('model-meta').classList.add('hidden');
+        return;
+      }
+      select.disabled = false;
+      $('model-filter').disabled = false;
+      for (const m of list) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+        if (m.id === prev) opt.selected = true;
+        select.appendChild(opt);
+      }
+      updateSelectedMeta();
+    }
+
+    function updateSelectedMeta() {
+      const selectedId = $('model-select').value;
+      const m = state.models.find((x) => x.id === selectedId);
+      const metaEl = $('model-meta');
+      if (!m) {
+        metaEl.classList.add('hidden');
+        return;
+      }
+      const parts = [];
+      if (m.inputTokenLimit) parts.push(`Context: ${Number(m.inputTokenLimit).toLocaleString()} tok`);
+      if (m.outputTokenLimit) parts.push(`Max output: ${Number(m.outputTokenLimit).toLocaleString()} tok`);
+      if (m.description) parts.push(m.description);
+      if (parts.length) {
+        metaEl.textContent = parts.join(' · ');
+        metaEl.classList.remove('hidden');
+      } else {
+        metaEl.classList.add('hidden');
+      }
+    }
+
+    function applyConfigUI(cfg) {
+      state.config = cfg;
+      $('provider').value = cfg.provider || 'gemini';
+      $('base-url').value = cfg.baseUrl || '';
+      $('custom-url-group').classList.toggle('hidden', cfg.provider !== 'custom');
+
+      const pInfo = cfg.providers?.[cfg.provider];
+      const hasKey = Boolean(pInfo?.hasSavedKey || pInfo?.hasEnvKey);
+      const badge = $('key-badge');
+      badge.textContent = hasKey ? `Key active (${pInfo.maskedKey})` : 'No key saved';
+      badge.className = 'badge' + (hasKey ? ' ok' : '');
+      $('masked-hint').textContent = hasKey ? `(saved: ${pInfo.maskedKey})` : '';
+
+      const act = $('active-badge');
+      act.textContent = cfg.model ? `Model: ${cfg.model}` : 'Model: none';
+      act.className = 'badge' + (cfg.model ? ' ok' : '');
+
+      const hdr = $('header-model-badge');
+      hdr.textContent = cfg.model ? `Model: ${cfg.model}` : 'Model: none';
+      hdr.className = 'badge' + (cfg.model ? ' ok' : '');
+    }
+
+    async function loadModels(explicit = false) {
+      const provider = $('provider').value;
+      const apiKey = $('api-key').value.trim();
+      const baseUrl = $('base-url').value.trim();
+      const pInfo = state.config?.providers?.[provider];
+      const hasSaved = Boolean(pInfo?.hasSavedKey || pInfo?.hasEnvKey);
+      if (!apiKey && !hasSaved) {
+        if (explicit) setStatus('Enter an API key first.', 'err');
+        return;
+      }
+      $('load-btn').disabled = true;
+      setStatus(`Fetching ${provider} models...`);
+      try {
+        const res = await api('/api/models', 'POST', { provider, apiKey, baseUrl });
+        state.models = res.models || [];
+        renderModels();
+        setStatus(`Loaded ${state.models.length} models for ${provider}.`, 'ok');
+      } catch (err) {
+        state.models = [];
+        renderModels();
+        setStatus(err.message, 'err');
+      } finally {
+        $('load-btn').disabled = false;
+      }
+    }
+
+    $('provider').addEventListener('change', () => {
+      const p = $('provider').value;
+      $('custom-url-group').classList.toggle('hidden', p !== 'custom');
+      $('api-key').value = '';
+      state.models = [];
+      renderModels();
+      if (state.config) {
+        const pInfo = state.config.providers?.[p];
+        const hasKey = Boolean(pInfo?.hasSavedKey || pInfo?.hasEnvKey);
+        const badge = $('key-badge');
+        badge.textContent = hasKey ? `Key active (${pInfo.maskedKey})` : 'No key saved';
+        badge.className = 'badge' + (hasKey ? ' ok' : '');
+        $('masked-hint').textContent = hasKey ? `(saved: ${pInfo.maskedKey})` : '';
+        if (hasKey) loadModels(false);
+      }
+    });
+
+    $('api-key').addEventListener('input', () => {
+      clearTimeout(state.debounceTimer);
+      const val = $('api-key').value.trim();
+      if (val.length >= 16) {
+        state.debounceTimer = setTimeout(() => loadModels(false), 550);
+      }
+    });
+
+    $('load-btn').addEventListener('click', () => loadModels(true));
+    $('model-filter').addEventListener('input', renderModels);
+    $('model-select').addEventListener('change', updateSelectedMeta);
+
+    $('save-btn').addEventListener('click', async () => {
+      try {
+        const updated = await api('/api/config', 'POST', {
+          provider: $('provider').value,
+          apiKey: $('api-key').value.trim(),
+          baseUrl: $('base-url').value.trim(),
+          model: $('model-select').value || state.config?.model || '',
+        });
+        $('api-key').value = '';
+        applyConfigUI(updated);
+        setStatus('Saved API key & model selection.', 'ok');
+      } catch (err) {
+        setStatus(err.message, 'err');
+      }
+    });
+
+    $('clear-btn').addEventListener('click', async () => {
+      try {
+        const updated = await api('/api/config', 'POST', {
+          provider: $('provider').value,
+          clearKey: true,
+          model: '',
+        });
+        $('api-key').value = '';
+        state.models = [];
+        applyConfigUI(updated);
+        renderModels();
+        setStatus('Cleared stored key for selected provider.', 'ok');
+      } catch (err) {
+        setStatus(err.message, 'err');
+      }
+    });
+
+    (async () => {
+      connectSSE();
+      try {
+        const cfg = await api('/api/config', 'GET');
+        applyConfigUI(cfg);
+        if (cfg.keyPresent) {
+          await loadModels(false);
+        }
+      } catch (err) {
+        setStatus(err.message, 'err');
+      }
+    })();
+  </script>
+</body>
+</html>
