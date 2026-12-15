@@ -12,7 +12,7 @@ This repository contains three JudgeGuard implementations tailored to different 
 | **Antigravity Lifecycle Plugin** | [`plugins/judgeguard-hooks/`](plugins/judgeguard-hooks/) | Antigravity IDE/CLI hook suite (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) | Workflow coherence & reality-grounding auditor (direct Gemini `PreToolUse`, isolated Codex CLI `Stop`, deterministic watchdog, 0 local models) |
 | **MCP Streamable HTTP Server** | [`packages/judgeguard_mcp_server/`](packages/judgeguard_mcp_server/) | FastAPI MCP server (`2025-11-25`) and simulator UI | Strict fail-closed 4-stage pipeline (`FastGate`, local policy grounding, optional AWS Bedrock evaluation, `FailSafeAudit`) |
 
-Other directories in this monorepo (such as `unified_betting_core/`, `packages/sharpbet_core/`, `research/`, `auri/`, `src/physionet_ecg/`, `src/kick/`, `web_ui/`, and `src/mobile_app_pwa/`) belong to separate domain projects and historical experiments rather than the JudgeGuard hook runtime.
+Remaining repository modules outside the JudgeGuard runtime include [`research/`](research/) (`friction_logs/`, `phase0_scoping/`–`phase3_validation/`, `kaggle_biohub/`), [`src/kaggle_stream/`](src/kaggle_stream/), [`src/kick/`](src/kick/), [`src/physionet_ecg/`](src/physionet_ecg/), and standalone root utility scripts/notebooks (`research_pipeline.py`, `nlm_orchestrator.py`, `guardian_agent_demo.py`, `deployment_pipeline.py`, `gemini_cli.sh`, `qwen_cli.sh`).
 
 ---
 
@@ -26,7 +26,7 @@ Other directories in this monorepo (such as `unified_betting_core/`, `packages/s
 - **Layer 00 (`_is_dangerous_command`):** Under the default `Nema zabrana` policy, `sudo` and system commands are permitted. Setting `JG_LEGACY_SECURITY=1` restores legacy destructive command regex checks.
 - **Layer 0.1 (`ResearchPipeline`):** Stores/checks cached verification state in `research.db` (SQLite).
 - **Layer 1:** Restricts `run_command` / `shell` actions during Phase 0/1 planning states.
-- **Layer 2 (`mobile_bridge`):** Integrates mobile bridge notifications when configured.
+- **Layer 2 (`mobile_bridge`):** Writes JSON verdict telemetry to runtime `src/mobile_app_pwa/public/app_config.json` dynamically via `_ensure_public_dir()` (gitignored; the standalone PWA frontend was removed from the repository).
 - **Layer 3 (`calculate_drift_score` & `BlockJudge`):** Computes lexical drift against `PROJECT_ESSENCE` (blocks when drift score `>= 0.40`) and consults `BlockJudge` (`src/antigravity_core/judge_flow.py`) via `GeminiClient` (`src/antigravity_core/gemini_client.py`).
 
 `src/antigravity_core/` also includes `guardian_agent.py`, `notion_client.py`, `unified_runner.py` (`UnifiedProductionRunner`), and `kritic_pipeline.py` (a LangGraph pipeline using `gemini-3.5-flash-lite`; note `kritic_pipeline.py` imports `langgraph`, `langchain_core`, `langchain_google_genai`, and `langchain_openai`, which must be installed separately as they are not listed in `requirements.txt`).
@@ -44,7 +44,7 @@ python3 judge_guard.py "Verify action"
 .venv/bin/pytest tests/test_judge_guard.py tests/test_judge_guard_security.py -v
 ```
 
-`tests/live_8stage_probe.py` exercises live multi-stage probing when API credentials are available.
+`tests/live_8stage_probe.py` exercises live multi-stage probing when API credentials are available, `package.json` provides `npm run probe` / `npm run health` wrappers around `src/antigravity_core/unified_runner.py`, and [`LICENSE`](LICENSE) / [`.licenses/`](.licenses/) preserve repository license files.
 
 ---
 

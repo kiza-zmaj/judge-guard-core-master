@@ -1,1 +1,0 @@
-# AURI Lambda utilities

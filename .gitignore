@@ -50,8 +50,6 @@ node_modules
 stream_status.json
 stream_incidents.jsonl
 
-# Large data ingestion artifacts
-unified_betting_core/data/mozzart_pdfs/
-unified_betting_core/data/*.log
-unified_betting_core/output/mozzart_parsed/
+# Runtime mobile bridge verdict output
+src/mobile_app_pwa/public/app_config.json
 
