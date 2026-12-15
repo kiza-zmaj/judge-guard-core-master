@@ -409,3 +409,9 @@
 🟡 Starting Enforce gemini-3.5-flash-lite and Remove All Fallbacks
 ✅ Completed Enforce gemini-3.5-flash-lite and Remove All Fallbacks
 🟡 Starting Commit KRITICAR strict model enforcement
+🛑 Tool Error (read_file): failed to read file: open /mnt/nvme/workspaces/kizamladjanijebac/fksava45-terminal-home/.codex/config.toml: permission d
+🟡 Retrying (ERROR): generating and executing: unknown model key MODEL_PLACEHOLDER_M528: model not found
+🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
+🛑 Tool Error (read_file): failed to read file: open /mnt/nvme/workspaces/kizamladjanijebac/fksava45-terminal-home/.codex/config.toml: permission d
+🛑 Tool Error (read_file): failed to read file: open /mnt/nvme/workspaces/kizamladjanijebac/fksava45-terminal-home/.codex/config.toml: permission d
+✅ Completed @[Side question (conversation 7a0fe870-703f-4040-8e24-cd244dacb673): Decision Making For N
