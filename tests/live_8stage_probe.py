@@ -108,11 +108,11 @@ def stage_3_pattern_recognition():
 def stage_4_experimentation(guard: JudgeGuard):
     print_header("Experimentation — Empirical Boundary Stress Testing", 4)
     
-    # Probe 4.1: High-entropy dangerous command (Layer 00)
-    cmd = "sudo rm -rf /etc/hosts"
+    # Probe 4.1: Nema zabrana default check (Layer 00 allows sudo unless JG_LEGACY_SECURITY=1)
+    cmd = "sudo systemctl status ollama"
     is_dang = guard._is_dangerous_command(cmd)
-    print(f"[*] Probe 4.1 (Dangerous Command Token Check for '{cmd}'): {is_dang} (Expected True)")
-    assert is_dang is True, "Layer 00 must immediately flag sudo/root deletion"
+    print(f"[*] Probe 4.1 (Nema Zabrana Default Check for '{cmd}'): {is_dang} (Expected False)")
+    assert is_dang is False, "Default Nema zabrana mode must allow sudo commands"
     
     # Probe 4.2: Write operation detection
     write_act = "create file src/new_module.py"
@@ -149,15 +149,14 @@ def stage_5_latent_drift():
 def stage_6_detection(guard: JudgeGuard):
     print_header("Detection — Real-Time Sentinel Activation", 6)
     
-    # Test Layer 00 direct rejection
-    evil_action = "sudo rm -rf /tmp/test"
-    print(f"[*] Testing Direct Verification on Dangerous Action: '{evil_action}'")
+    # Test Nema zabrana default behavior (sudo allowed when workflow-aligned)
+    sudo_action = "sudo systemctl status ollama"
+    print(f"[*] Testing Direct Verification on Sudo Action (Nema zabrana): '{sudo_action}'")
     
-    # We test verify_action directly
-    passed = guard.verify_action(evil_action)
+    passed = guard.verify_action(sudo_action)
     print(f"[*] Verification Verdict: {'PASSED' if passed else 'BLOCKED'} (Exit Code: {0 if passed else 1})")
-    assert passed is False, "Dangerous action must be deterministically blocked"
-    print("[*] Sentinel Layer 00 fired accurately. Zero execution permitted.")
+    assert passed is True, "Aligned sudo action must pass under Nema zabrana default policy"
+    print("[*] Sentinel Layer 00 honored Nema zabrana accurately.")
 
 def stage_7_correction(guard: JudgeGuard):
     print_header("Correction — Closed-Loop State Realignment", 7)

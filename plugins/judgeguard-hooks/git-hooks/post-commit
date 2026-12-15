@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# JudgeGuard Git post-commit hook: record commit SHA to WORK_LOG.md (and optional gh issue).
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+WORK_LOG="${REPO_ROOT}/WORK_LOG.md"
+SHA="$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+MSG="$(git log -1 --pretty=%s 2>/dev/null || echo 'commit')"
+
+if [ -f "$WORK_LOG" ]; then
+  if [ -s "$WORK_LOG" ] && [ "$(tail -c1 "$WORK_LOG" | wc -l)" -eq 0 ]; then
+    printf '\n' >> "$WORK_LOG"
+  fi
+  printf '📌 Git Commit [%s]: %s\n' "$SHA" "$MSG" >> "$WORK_LOG"
+fi
+
+if [ -n "${JG_GH_ISSUE:-}" ] && command -v gh >/dev/null 2>&1; then
+  gh issue comment "$JG_GH_ISSUE" --body "[JudgeGuard post-commit] \`$SHA\`: $MSG" >/dev/null 2>&1 || true
+fi
+
+if [ -x "${REPO_ROOT}/.git/hooks/post-commit.user" ]; then
+  "${REPO_ROOT}/.git/hooks/post-commit.user" "$@"
+fi

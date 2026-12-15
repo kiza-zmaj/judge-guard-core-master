@@ -33,7 +33,9 @@ exports/
 actions-runner/
 
 # Local tools
-.cache/
+.cache/notion_queue.json
+.pytest_cache/
+catboost_info/
 .conda/
 .clj-kondo/
 .lsp/
