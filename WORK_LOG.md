@@ -412,3 +412,6 @@
 🟡 Starting @[file:///home/kizamladjanijebac/Documents/jude%20guard/judge-guard-core-master/.agent/rul
 🟡 Starting fix _sync_turn_state empty prompt guard
 ✅ Completed fix _sync_turn_state empty prompt guard
+🟡 Starting @[plugin:judgeguard-hooks] @[plugin:cloudflare]
+🟡 Starting update installed judgeguard-hooks plugin from fix_sync_turn_state
+✅ Completed update installed judgeguard-hooks plugin from fix_sync_turn_state
