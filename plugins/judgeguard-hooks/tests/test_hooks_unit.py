@@ -948,6 +948,130 @@ class TestGate(unittest.TestCase):
                 )
             self.assertEqual(res, {"decision": "allow"})
 
+    def test_empty_last_user_input_preserves_active_turn_state(self):
+        from unittest.mock import patch
+        from lib.gate import _sync_turn_state, handle_pre_invocation, handle_pre_tool_use
+        from lib.logger import handle_post_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            app_file = repo / "app.py"
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            prompt = "Refactor authentication flow in app.py"
+
+            handle_pre_invocation(
+                {"conversationId": "c-empty-turn", "cwd": str(repo), "lastUserInput": prompt, "invocationNum": 1},
+                cfg,
+                store,
+            )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": prompt,
+                    "stepIdx": 1,
+                    "toolCall": {"name": "ask_question", "args": {}},
+                },
+                cfg,
+                store,
+            )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": prompt,
+                    "stepIdx": 2,
+                    "toolCall": {"name": "write_file", "args": {"Path": str(app_file), "Content": "x = 2\n"}},
+                },
+                cfg,
+                store,
+            )
+            mid = store.load_session("c-empty-turn")
+            mid["continuation_count"] = 1
+            store.save_session("c-empty-turn", mid)
+            expected_hash = mid["last_prompt_hash"]
+            expected_worklog_hash = mid["worklog_started_prompt_hash"]
+            self.assertTrue(expected_hash)
+            self.assertTrue(expected_worklog_hash)
+
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": "",
+                    "stepIdx": 3,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(app_file)}},
+                },
+                cfg,
+                store,
+            )
+            _sync_turn_state(store, "c-empty-turn", "   \n")
+
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}):
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c-empty-turn",
+                        "cwd": str(repo),
+                        "lastUserInput": "",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(app_file), "Target": "x = 2"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            self.assertEqual(res, {"decision": "allow"})
+            after = store.load_session("c-empty-turn")
+            self.assertEqual(after["touched_files"], ["app.py"])
+            self.assertTrue(after["clarified"])
+            self.assertEqual(after["last_prompt_hash"], expected_hash)
+            self.assertEqual(after["active_topic_prompt"], prompt)
+            self.assertEqual(after["continuation_count"], 1)
+            self.assertEqual(after["worklog_started_prompt_hash"], expected_worklog_hash)
+            self.assertGreaterEqual(after["turn_tool_calls"], 3)
+
+    def test_empty_last_user_input_preserves_workflow_lock_and_hard_halt(self):
+        from lib.gate import _sync_turn_state, handle_pre_tool_use
+        from lib.state import prompt_hash
+        from lib.supervisor import lock_workflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            app_file = repo / "app.py"
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            prompt = "Update app.py carefully"
+
+            st = store.load_session("c-empty-lock")
+            st["last_prompt_hash"] = prompt_hash(prompt)
+            st["active_topic_prompt"] = prompt
+            st["touched_files"] = ["app.py"]
+            st["turn_tool_calls"] = 2
+            store.save_session("c-empty-lock", st)
+            lock_workflow(store, "c-empty-lock", "gemini-3.5-flash-lite failed twice", prompt=prompt)
+
+            synced = _sync_turn_state(store, "c-empty-lock", "")
+            self.assertTrue(synced["workflow_locked"])
+            self.assertEqual(synced["last_prompt_hash"], prompt_hash(prompt))
+            self.assertEqual(synced["touched_files"], ["app.py"])
+
+            synced["awaiting_answer"] = True
+            store.save_session("c-empty-lock", synced)
+            blocked = handle_pre_tool_use(
+                {
+                    "conversationId": "c-empty-lock",
+                    "cwd": str(repo),
+                    "lastUserInput": "",
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(app_file), "Target": "x = 1"}},
+                },
+                cfg,
+                store,
+                judge,
+            )
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("[JudgeGuard HARD HALT]", blocked["reason"])
+            self.assertTrue(store.load_session("c-empty-lock")["workflow_locked"])
+
 
 class TestLogger(unittest.TestCase):
     def test_post_tool_use_tracks_touched_files_and_logs_zero_network(self):

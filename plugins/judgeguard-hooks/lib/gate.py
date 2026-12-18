@@ -266,8 +266,10 @@ def resolve_effective_prompt(payload: dict[str, Any], session: dict[str, Any], s
 def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, Any]:
     """Update per-conversation session state cleanly across turn boundaries."""
     session = store.load_session(conv_id)
-    new_hash = _prompt_hash(prompt)
     old_hash = session.get("last_prompt_hash") or ""
+    if not (prompt or "").strip() and old_hash:
+        return session
+    new_hash = _prompt_hash(prompt)
     if new_hash == old_hash:
         return session
 
