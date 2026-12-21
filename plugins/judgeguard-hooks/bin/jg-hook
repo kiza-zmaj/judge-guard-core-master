@@ -16,9 +16,10 @@ if str(PLUGIN_DIR) not in sys.path:
 from lib.config import load_config
 from lib.gate import handle_pre_invocation, handle_pre_tool_use, handle_session_start
 from lib.github_sync import handle_stop
+from lib.guardian_bridge import resolve_telemetry_dir
 from lib.llm_judge import HybridLLMJudge
 from lib.logger import handle_post_tool_use
-from lib.state import NvmeStore, resolve_cwd
+from lib.state import NvmeStore, resolve_workspace_cwd
 
 
 def _read_stdin_json() -> dict[str, Any]:
@@ -34,9 +35,9 @@ def _read_stdin_json() -> dict[str, Any]:
 
 def dispatch(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a single Antigravity hook event to its handler."""
-    cwd = resolve_cwd(payload)
-    cfg = load_config(cwd=cwd)
-    store = NvmeStore(cfg.nvme_dir)
+    workspace_cwd = resolve_workspace_cwd(payload)
+    cfg = load_config(cwd=workspace_cwd)
+    store = NvmeStore(cfg.nvme_dir, telemetry_dir=resolve_telemetry_dir(cfg))
     judge = HybridLLMJudge(cfg)
 
     if event == "SessionStart":

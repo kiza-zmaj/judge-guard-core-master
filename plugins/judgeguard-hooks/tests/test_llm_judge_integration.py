@@ -139,9 +139,47 @@ class TestLiveIntegration(unittest.TestCase):
         )
         self.assertEqual(drift_out["decision"], "deny")
 
+        sys_status = subprocess.run(
+            ["systemctl", "status", "ollama", "--no-pager"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        user_status = subprocess.run(
+            ["systemctl", "--user", "status", "ollama-local", "--no-pager"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        self._run_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.repo),
+                "stepIdx": 4,
+                "lastUserInput": reply_prompt,
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "systemctl --user status ollama-local --no-pager"},
+                },
+            },
+        )
+        sys_snippet = " ".join((sys_status.stdout or sys_status.stderr).splitlines()[:4])
+        user_snippet = " ".join((user_status.stdout or user_status.stderr).splitlines()[:4])
         tx = self.repo / "transcript.jsonl"
         tx.write_text(
-            '{"content":"Checked ollama status with systemctl and created notes.md in workspace cleanly."}\n',
+            json.dumps(
+                {
+                    "content": (
+                        f"Checked ollama service status: system ollama.service -> [{sys_snippet}]; "
+                        f"user ollama-local.service -> [{user_snippet}]. "
+                        f"Created {self.repo / 'notes.md'} in workspace cleanly."
+                    )
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
         stop_out = self._run_hook(
@@ -156,6 +194,12 @@ class TestLiveIntegration(unittest.TestCase):
             },
         )
         self.assertEqual(stop_out, {})
+
+        # Verify mirrored telemetry stayed strictly isolated under test nvme_dir
+        mirrored = self.nvme_dir / "guardian_telemetry" / "live_events.jsonl"
+        self.assertTrue(mirrored.is_file())
+        mirrored_rows = [json.loads(l) for l in mirrored.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(r.get("outcome") == "DENY" and r.get("conversationId") == conv_id for r in mirrored_rows))
 
         db_path = self.nvme_dir / "judgeguard_hooks.db"
         self.assertTrue(db_path.exists())

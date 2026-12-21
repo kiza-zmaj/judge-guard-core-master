@@ -62,6 +62,24 @@ def load_hook_guardian_module(
     return module
 
 
+def resolve_telemetry_dir(cfg: JudgeConfig | None) -> Path | None:
+    """Resolve isolated telemetry dir for judge-guard live feed (never pollutes live feed from test NVMe dirs)."""
+    explicit = os.environ.get("JUDGEGUARD_TELEMETRY_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    if cfg is None:
+        return None
+    try:
+        is_custom_nvme = cfg.nvme_dir.resolve() != DEFAULT_NVME_DIR.resolve()
+    except OSError:
+        is_custom_nvme = str(cfg.nvme_dir) != str(DEFAULT_NVME_DIR)
+    if is_custom_nvme:
+        return cfg.nvme_dir / "guardian_telemetry"
+    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    base = Path(app_data).expanduser() if app_data else (Path.home() / ".gemini" / "antigravity")
+    return base / "plugin_data" / "judge-guard"
+
+
 @contextmanager
 def _isolated_guardian_env(cfg: JudgeConfig | None) -> Iterator[None]:
     """Direct HookGuardian telemetry under custom test NVMe dirs or judge-guard sidecar storage."""
@@ -80,9 +98,7 @@ def _isolated_guardian_env(cfg: JudgeConfig | None) -> Iterator[None]:
     else:
         plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
         if plugin_data and Path(plugin_data).name != "judge-guard":
-            app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-            base = Path(app_data).expanduser() if app_data else (Path.home() / ".gemini" / "antigravity")
-            target_dir = base / "plugin_data" / "judge-guard"
+            target_dir = resolve_telemetry_dir(cfg)
 
     if target_dir is None:
         yield

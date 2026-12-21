@@ -104,6 +104,22 @@ def _extract_codex_agent_message(raw_output: str) -> str:
     return last_msg
 
 
+def bound_prompt_text(text: str | None, max_chars: int = 900) -> str:
+    """Normalize whitespace and preserve head + tail when bounding long user prompts."""
+    compact = " ".join((text or "").split())
+    if max_chars <= 0:
+        return ""
+    if len(compact) <= max_chars:
+        return compact
+    if max_chars < 20:
+        return compact[:max_chars]
+    sep = " ... "
+    avail = max_chars - len(sep)
+    head_len = max(1, (avail * 3) // 5)
+    tail_len = max(1, avail - head_len)
+    return f"{compact[:head_len].rstrip()}{sep}{compact[-tail_len:].lstrip()}"
+
+
 def build_judge_payload(
     user_prompt: str,
     workflow_trace: list[str],
@@ -111,10 +127,11 @@ def build_judge_payload(
     action: dict[str, Any],
     *,
     max_trace: int = 24,
+    max_prompt_chars: int = 900,
 ) -> dict[str, Any]:
     """Assemble compact token-bounded context payload for JudgeGuard."""
     return {
-        "user_prompt": (user_prompt or "")[:400],
+        "user_prompt": bound_prompt_text(user_prompt, max_chars=max_prompt_chars),
         "workflow_trace": list(workflow_trace[-max(1, max_trace):]),
         "grounding": dict(grounding),
         "action": dict(action),

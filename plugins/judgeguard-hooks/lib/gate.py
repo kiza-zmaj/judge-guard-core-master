@@ -11,8 +11,8 @@ from typing import Any, Literal
 
 from lib.config import JudgeConfig
 from lib.guardian_bridge import merge_inject_steps, validate as validate_guardian
-from lib.llm_judge import HybridLLMJudge, build_judge_payload
-from lib.state import NvmeStore, prompt_hash as _prompt_hash, resolve_cwd
+from lib.llm_judge import HybridLLMJudge, bound_prompt_text, build_judge_payload
+from lib.state import NvmeStore, prompt_hash as _prompt_hash, resolve_cwd, resolve_workspace_cwd
 from lib.supervisor import (
     check_workflow_lock,
     clear_lock_fields,
@@ -68,7 +68,7 @@ _SHELL_META_MUTATION_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_READ_CMD_RE = re.compile(
-    r"^\s*(?:sudo\s+)?(?:git\s+(?:-C\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s+)?(?:status|log|diff|branch|show|rev-parse|ls-files|remote\s+(?:-v|get-url))\b|docker\s+(?:ps|inspect|logs|images|info|version)\b|ls\b|cat\b|head\b|tail\b|wc\b|sort\b|uniq\b|cut\b|tr\b|echo\b|printf\b|stat\b|readlink\b|realpath\b|pwd\b|which\b|command\s+-v\b|env\b|printenv\b|ps\b|df\b|du\b|lsblk\b|ss\b|rg\b|grep\b|egrep\b|fgrep\b|jq\b|uname\b|whoami\b|id\b|date\b|true\b|find\b(?![^\n]*(?:-delete|-exec|-execdir|-ok|-fprint))|pytest\b|(?:[^\s'\"]*/)?\.venv/bin/pytest\b|systemctl\s+(?:--user\s+)?status\b|journalctl\b|ollama\s+(?:ps|list|show)\b|free\b|lscpu\b|lspci\b|ip\s+(?:addr|route)\b|agy\s+plugin\s+(?:list|validate)\b)",
+    r"^\s*(?:sudo\s+)?(?:git\s+(?:-C\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s+)?(?:status|log|diff|branch|show|rev-parse|ls-files|remote\s+(?:-v|get-url))\b|docker\s+(?:ps|inspect|logs|images|info|version)\b|ls\b|cat\b|head\b|tail\b|wc\b|sort\b|uniq\b|cut\b|tr\b|echo\b|printf\b|stat\b|readlink\b|realpath\b|pwd\b|which\b|command\s+-v\b|env\b|printenv\b|ps\b|df\b|du\b|lsblk\b|ss\b|rg\b|grep\b|egrep\b|fgrep\b|jq\b|uname\b|whoami\b|id\b|date\b|true\b|find\b(?![^\n]*(?:-delete|-exec|-execdir|-ok|-fprint))|pytest\b|(?:[^\s'\"]*/)?\.venv/bin/pytest\b|python3?\s+-m\s+(?:unittest|py_compile)\b|ruff\s+(?:check(?![^\n]*--fix\b)|format\s+--check\b)|flake8\b|mypy\b|node\s+--(?:check|test)\b|systemctl\s+(?:--user\s+)?status\b|journalctl\b|ollama\s+(?:ps|list|show)\b|free\b|lscpu\b|lspci\b|ip\s+(?:addr|route)\b|agy\s+plugin\s+(?:list|validate)\b)",
     re.IGNORECASE,
 )
 
@@ -200,6 +200,15 @@ def is_continuation_directive(prompt: str | None) -> bool:
     return bool(_CONTINUATION_RE.search(raw))
 
 
+def is_substantive_slash_task(prompt: str | None) -> bool:
+    """Return True for slash-prefixed prompts carrying a multi-word or long task description."""
+    raw = (prompt or "").strip()
+    if not raw.startswith("/"):
+        return False
+    parts = raw.split()
+    return len(parts) >= 3 or (len(parts) >= 2 and len(raw) > 40)
+
+
 def is_trivial_prompt(prompt: str | None) -> bool:
     """Return True for empty, slash-command, or short confirmation/continuation inputs."""
     raw = (prompt or "").strip()
@@ -240,7 +249,7 @@ def extract_prompt_fallback(transcript_path: str | None) -> str:
                 cleaned = re.sub(r"</?(?:SYSTEM_MESSAGE|USER_REQUEST|ADDITIONAL_METADATA)>", " ", content)
                 cleaned = " ".join(cleaned.split())
                 if cleaned:
-                    return cleaned[:400]
+                    return bound_prompt_text(cleaned)
     except OSError:
         return ""
     return ""
@@ -250,24 +259,29 @@ def resolve_effective_prompt(payload: dict[str, Any], session: dict[str, Any], s
     """Return non-empty prompt for JudgeGuard evaluation across root turns and subagents."""
     raw = str(payload.get("lastUserInput") or "").strip()
     active = str(session.get("active_topic_prompt") or "").strip()
-    if raw and not (active and (is_trivial_prompt(raw) or is_continuation_directive(raw) or is_hook_continuation(raw))):
-        return raw[:400]
+    if raw and (
+        is_substantive_slash_task(raw)
+        or not (active and (is_trivial_prompt(raw) or is_continuation_directive(raw) or is_hook_continuation(raw)))
+    ):
+        return bound_prompt_text(raw)
     if active:
-        return active[:400]
+        return bound_prompt_text(active)
     fallback = extract_prompt_fallback(payload.get("transcriptPath"))
     if fallback:
         session["active_topic_prompt"] = fallback
         if store is not None:
             store.save_session(str(payload.get("conversationId") or "default"), session)
         return fallback
-    return raw[:400]
+    return bound_prompt_text(raw)
 
 
 def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, Any]:
     """Update per-conversation session state cleanly across turn boundaries."""
     session = store.load_session(conv_id)
-    new_hash = _prompt_hash(prompt)
     old_hash = session.get("last_prompt_hash") or ""
+    if not (prompt or "").strip() and old_hash:
+        return session
+    new_hash = _prompt_hash(prompt)
     if new_hash == old_hash:
         return session
 
@@ -286,6 +300,7 @@ def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, A
 
     session["last_prompt_hash"] = new_hash
     session["continuation_count"] = 0
+    session["guardian_continue_pending"] = False
     session["touched_files"] = []
     session["turn_tool_calls"] = 0
     session["worklog_started_prompt_hash"] = ""
@@ -294,31 +309,39 @@ def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, A
         session["awaiting_answer"] = False
         session["clarified"] = True
         session["injected_for_prompt_hash"] = new_hash
-        if is_hook_continuation(str(session.get("active_topic_prompt") or "")) and not is_trivial_prompt(prompt) and not is_hook_continuation(prompt):
-            session["active_topic_prompt"] = (prompt or "")[:400]
+        if (
+            is_hook_continuation(str(session.get("active_topic_prompt") or ""))
+            and (is_substantive_slash_task(prompt) or (not is_trivial_prompt(prompt) and not is_hook_continuation(prompt)))
+        ):
+            session["active_topic_prompt"] = bound_prompt_text(prompt)
+    elif is_substantive_slash_task(prompt):
+        session["active_topic_prompt"] = bound_prompt_text(prompt)
+        session["injected_for_prompt_hash"] = new_hash
     elif is_trivial_prompt(prompt) or (
         has_active_topic and (is_continuation_directive(prompt) or is_hook_continuation(prompt))
     ):
         session["injected_for_prompt_hash"] = new_hash
     elif not old_hash and session.get("clarified"):
-        session["active_topic_prompt"] = (prompt or "")[:400]
+        session["active_topic_prompt"] = bound_prompt_text(prompt)
         session["injected_for_prompt_hash"] = new_hash
     else:
         session["clarified"] = False
         session["awaiting_answer"] = False
-        session["active_topic_prompt"] = (prompt or "")[:400]
+        session["active_topic_prompt"] = bound_prompt_text(prompt)
         session["injected_for_prompt_hash"] = ""
 
     store.save_session(conv_id, session)
     return session
 
 
-def _extract_target_path(args: dict[str, Any], cwd: Path) -> str | None:
+def _extract_target_path(args: dict[str, Any], cwd: Path | None) -> str | None:
     for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "path"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             p = Path(val).expanduser()
-            return str(p if p.is_absolute() else (cwd / p))
+            if p.is_absolute():
+                return str(p)
+            return str(cwd / p) if cwd is not None else None
     return None
 
 
@@ -339,12 +362,15 @@ def _git_branch(cwd: Path) -> str | None:
         return None
 
 
-def extract_grounding(cwd: Path, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+def extract_grounding(cwd: Path | None, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Collect real filesystem and git grounding facts for JudgeGuard without null noise."""
-    grounding: dict[str, Any] = {"cwd": str(cwd)}
-    branch = _git_branch(cwd)
-    if branch is not None:
-        grounding["git_branch"] = branch
+    if cwd is None:
+        grounding: dict[str, Any] = {"cwd": "", "workspace_active": False}
+    else:
+        grounding = {"cwd": str(cwd)}
+        branch = _git_branch(cwd)
+        if branch is not None:
+            grounding["git_branch"] = branch
     target = _extract_target_path(args, cwd)
     if target is not None:
         t_path = Path(target)
@@ -536,7 +562,7 @@ def handle_pre_tool_use(
     """Enforce Pre-Task Question Gate and Reality/Sense/Workflow JudgeGuard check."""
     conv_id = str(payload.get("conversationId") or "default")
     prompt = str(payload.get("lastUserInput") or "")
-    cwd = resolve_cwd(payload)
+    cwd = resolve_workspace_cwd(payload)
     session = _sync_turn_state(store, conv_id, prompt)
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}

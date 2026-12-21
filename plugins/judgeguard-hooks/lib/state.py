@@ -15,15 +15,20 @@ import time
 from typing import Any, Iterator
 
 
-def resolve_cwd(payload: dict[str, Any]) -> Path:
-    """Resolve agent workspace root from hook stdin payload."""
+def resolve_workspace_cwd(payload: dict[str, Any]) -> Path | None:
+    """Resolve explicit workspace root from hook stdin payload, or None if no workspace is active."""
     raw_cwd = payload.get("cwd")
     if isinstance(raw_cwd, str) and raw_cwd.strip():
         return Path(raw_cwd).expanduser()
     ws_paths = payload.get("workspacePaths")
     if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) and ws_paths[0].strip():
         return Path(ws_paths[0]).expanduser()
-    return Path.cwd()
+    return None
+
+
+def resolve_cwd(payload: dict[str, Any]) -> Path:
+    """Resolve agent workspace root from hook stdin payload (falls back to Path.cwd())."""
+    return resolve_workspace_cwd(payload) or Path.cwd()
 
 
 def _safe_conv_id(conversation_id: str | None) -> str:
@@ -39,11 +44,12 @@ def prompt_hash(prompt: str | None) -> str:
 class NvmeStore:
     """Thread/process-safe NVMe state, SQLite WAL, workflow trace, and sync queue store."""
 
-    def __init__(self, nvme_dir: Path) -> None:
+    def __init__(self, nvme_dir: Path, telemetry_dir: Path | None = None) -> None:
         self.nvme_dir = Path(nvme_dir)
         self.sessions_dir = self.nvme_dir / "sessions"
         self.db_path = self.nvme_dir / "judgeguard_hooks.db"
         self.sync_queue_path = self.nvme_dir / "pending_github_sync.jsonl"
+        self.telemetry_dir = Path(telemetry_dir) if telemetry_dir is not None else None
 
     @contextmanager
     def _file_lock(self, lock_path: Path) -> Iterator[None]:
@@ -112,6 +118,7 @@ class NvmeStore:
             "last_prompt_hash": "",
             "injected_for_prompt_hash": "",
             "continuation_count": 0,
+            "guardian_continue_pending": False,
             "touched_files": [],
             "turn_tool_calls": 0,
             "worklog_started_prompt_hash": "",
@@ -213,14 +220,65 @@ class NvmeStore:
             trace.append(f"{step_num}: {tool}({target}) -> {status}")
         return trace
 
+    def _mirror_verdict_telemetry(
+        self,
+        conversation_id: str,
+        tool_name: str,
+        verdict: str,
+        why: str,
+        backend: str,
+    ) -> None:
+        """Mirror high-signal judge verdicts into judge-guard live_events.jsonl when configured."""
+        if self.telemetry_dir is None or verdict not in {"DENY", "PRIMARY_FAIL", "HALT", "TURN_ERROR"}:
+            return
+        now = time.time()
+        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int((now % 1) * 1_000_000):06d}Z"
+        hook_event = "Stop" if tool_name == "Stop" else "PreToolUse"
+        if verdict == "HALT":
+            hook_event = "Supervisor"
+        clean_why = " ".join((why or "").split())[:280]
+        record = {
+            "ts": ts_iso,
+            "epochMs": int(now * 1000),
+            "conversationId": conversation_id,
+            "hookEvent": hook_event,
+            "outcome": verdict,
+            "summary": f"{backend or 'judge'}: {verdict} ({tool_name})",
+            "toolName": tool_name,
+            "target": backend,
+            "reason": clean_why,
+            "guidance": "",
+            "driftScore": None,
+            "goal": "",
+            "modelName": "",
+            "cwd": "",
+            "stats": {"readFilesCount": 0, "unverifiedCount": 0, "activeErrorStreaks": 0},
+        }
+        try:
+            lock_path = self.telemetry_dir / ".live_events.lock"
+            events_path = self.telemetry_dir / "live_events.jsonl"
+            with self._file_lock(lock_path):
+                self.telemetry_dir.mkdir(parents=True, exist_ok=True)
+                with open(events_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                if events_path.stat().st_size > 160 * 1024:
+                    lines = events_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if len(lines) > 300:
+                        tmp_ev = events_path.with_suffix(".tmp")
+                        tmp_ev.write_text("\n".join(lines[-250:]) + "\n", encoding="utf-8")
+                        os.replace(tmp_ev, events_path)
+        except OSError:
+            pass
+
     def record_verdict(self, conversation_id: str, tool_name: str, verdict: str, why: str, backend: str) -> None:
-        """Persist a JudgeGuard LLM verdict to NVMe SQLite."""
+        """Persist a JudgeGuard LLM verdict to NVMe SQLite and optionally mirror alerts."""
         self.init_storage()
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO verdicts (conversation_id, tool_name, verdict, why, backend, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (conversation_id, tool_name, verdict, why[:240], backend, time.time()),
             )
+        self._mirror_verdict_telemetry(conversation_id, tool_name, verdict, why, backend)
 
     def record_turn(self, conversation_id: str, prompt_hash: str, status: str, commit_sha: str | None) -> None:
         """Record completed/stopped turn metadata in NVMe SQLite."""
