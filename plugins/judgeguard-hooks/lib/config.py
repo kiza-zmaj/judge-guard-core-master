@@ -219,7 +219,7 @@ def _as_int_or_none(value: Any) -> int | None:
 def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = None) -> JudgeConfig:
     """Resolve configuration from defaults, trusted global JSON, restricted workspace JSON, .env, and JG_* env vars."""
     environ = os.environ if env is None else env
-    work_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+    work_dir = Path(cwd).expanduser() if cwd is not None and str(cwd).strip() else None
     home_dir = Path(environ.get("HOME", str(Path.home())))
 
     merged: dict[str, Any] = {
@@ -249,10 +249,11 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
     global_cfg = _load_json_dict(home_dir / ".gemini" / "judgeguard.json")
     merged.update(global_cfg)
 
-    workspace_cfg = _load_json_dict(work_dir / ".judgeguard.json")
-    for k, v in workspace_cfg.items():
-        if k not in _WORKSPACE_BLOCKED_KEYS:
-            merged[k] = v
+    if work_dir is not None:
+        workspace_cfg = _load_json_dict(work_dir / ".judgeguard.json")
+        for k, v in workspace_cfg.items():
+            if k not in _WORKSPACE_BLOCKED_KEYS:
+                merged[k] = v
 
     env_overrides = {
         "JG_NVME_DIR": "nvme_dir",
@@ -287,7 +288,8 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         key_pool.extend(_split_key_list(environ["JG_API_KEYS"]))
     key_pool.extend(_coerce_key_list(global_cfg.get("api_keys")))
     key_pool.extend(parse_env_keys(owui_env_path, ("OPENAI_API_KEYS", "GEMINI_API_KEYS", "GEMINI_AUDIO_API_KEY")))
-    key_pool.extend(parse_env_keys(work_dir / ".env", ("GEMINI_API_KEYS", "GEMINI_API_KEY")))
+    if work_dir is not None:
+        key_pool.extend(parse_env_keys(work_dir / ".env", ("GEMINI_API_KEYS", "GEMINI_API_KEY")))
 
     codex_key = str(merged.get("codex_terminal_key") or "").strip()
     if not codex_key:

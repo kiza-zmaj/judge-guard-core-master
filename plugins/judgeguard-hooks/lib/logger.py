@@ -10,7 +10,7 @@ from typing import Any
 from lib.config import JudgeConfig
 from lib.gate import CLARIFY_TOOLS, _prompt_hash, _summarize_action, _sync_turn_state, classify_tool
 from lib.guardian_bridge import validate as validate_guardian
-from lib.state import NvmeStore, resolve_cwd
+from lib.state import NvmeStore, resolve_workspace_cwd
 from lib.supervisor import clear_lock_fields
 
 FILE_MUTATING_TOOLS = {
@@ -22,7 +22,7 @@ FILE_MUTATING_TOOLS = {
 }
 
 
-def extract_touched_files(tool_name: str, args: dict[str, Any], cwd: Path) -> list[str]:
+def extract_touched_files(tool_name: str, args: dict[str, Any], cwd: Path | None) -> list[str]:
     """Extract normalized workspace-relative file paths for file-editing tool calls."""
     if (tool_name or "").strip().lower() not in FILE_MUTATING_TOOLS:
         return []
@@ -34,14 +34,22 @@ def extract_touched_files(tool_name: str, args: dict[str, Any], cwd: Path) -> li
             raw_paths.append(val.strip())
             break
 
-    base = cwd.resolve()
+    base = cwd.resolve() if cwd is not None else None
     result: list[str] = []
     for raw in raw_paths:
         candidate = Path(raw).expanduser()
-        abs_path = (base / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
-        try:
-            rel = abs_path.relative_to(base).as_posix()
-        except ValueError:
+        if candidate.is_absolute():
+            abs_path = candidate.resolve()
+        elif base is not None:
+            abs_path = (base / candidate).resolve()
+        else:
+            continue
+        if base is not None:
+            try:
+                rel = abs_path.relative_to(base).as_posix()
+            except ValueError:
+                rel = abs_path.as_posix()
+        else:
             rel = abs_path.as_posix()
         if rel not in result:
             result.append(rel)
@@ -83,7 +91,7 @@ def handle_post_tool_use(payload: dict[str, Any], cfg: JudgeConfig, store: NvmeS
     """Buffer PostToolUse telemetry onto NVMe and update workspace WORK_LOG.md with zero LLM/network calls."""
     conv_id = str(payload.get("conversationId") or "default")
     prompt = str(payload.get("lastUserInput") or "")
-    cwd = resolve_cwd(payload)
+    cwd = resolve_workspace_cwd(payload)
     session = _sync_turn_state(store, conv_id, prompt)
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -120,7 +128,7 @@ def handle_post_tool_use(payload: dict[str, Any], cfg: JudgeConfig, store: NvmeS
             },
         )
 
-    if _is_worklog_enabled(cwd, cfg):
+    if cwd is not None and _is_worklog_enabled(cwd, cfg):
         worklog_path = cwd / "WORK_LOG.md"
         p_hash = _prompt_hash(prompt)
         if kind == "mutating" and session.get("worklog_started_prompt_hash") != p_hash:
@@ -132,7 +140,7 @@ def handle_post_tool_use(payload: dict[str, Any], cfg: JudgeConfig, store: NvmeS
     store.save_session(conv_id, session)
     validate_guardian("PostToolUse", payload, cfg)
 
-    if cfg.commit_mode == "per_tool" and status == "ok" and touched:
+    if cwd is not None and cfg.commit_mode == "per_tool" and status == "ok" and touched:
         try:
             from lib.github_sync import maybe_commit_per_tool
 

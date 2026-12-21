@@ -948,6 +948,130 @@ class TestGate(unittest.TestCase):
                 )
             self.assertEqual(res, {"decision": "allow"})
 
+    def test_empty_last_user_input_preserves_active_turn_state(self):
+        from unittest.mock import patch
+        from lib.gate import _sync_turn_state, handle_pre_invocation, handle_pre_tool_use
+        from lib.logger import handle_post_tool_use
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            app_file = repo / "app.py"
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            prompt = "Refactor authentication flow in app.py"
+
+            handle_pre_invocation(
+                {"conversationId": "c-empty-turn", "cwd": str(repo), "lastUserInput": prompt, "invocationNum": 1},
+                cfg,
+                store,
+            )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": prompt,
+                    "stepIdx": 1,
+                    "toolCall": {"name": "ask_question", "args": {}},
+                },
+                cfg,
+                store,
+            )
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": prompt,
+                    "stepIdx": 2,
+                    "toolCall": {"name": "write_file", "args": {"Path": str(app_file), "Content": "x = 2\n"}},
+                },
+                cfg,
+                store,
+            )
+            mid = store.load_session("c-empty-turn")
+            mid["continuation_count"] = 1
+            store.save_session("c-empty-turn", mid)
+            expected_hash = mid["last_prompt_hash"]
+            expected_worklog_hash = mid["worklog_started_prompt_hash"]
+            self.assertTrue(expected_hash)
+            self.assertTrue(expected_worklog_hash)
+
+            handle_post_tool_use(
+                {
+                    "conversationId": "c-empty-turn",
+                    "cwd": str(repo),
+                    "lastUserInput": "",
+                    "stepIdx": 3,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(app_file)}},
+                },
+                cfg,
+                store,
+            )
+            _sync_turn_state(store, "c-empty-turn", "   \n")
+
+            with patch.object(judge, "evaluate_step", return_value={"ok": True, "why": "", "backend": "cloud", "authoritative": True}):
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c-empty-turn",
+                        "cwd": str(repo),
+                        "lastUserInput": "",
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(app_file), "Target": "x = 2"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            self.assertEqual(res, {"decision": "allow"})
+            after = store.load_session("c-empty-turn")
+            self.assertEqual(after["touched_files"], ["app.py"])
+            self.assertTrue(after["clarified"])
+            self.assertEqual(after["last_prompt_hash"], expected_hash)
+            self.assertEqual(after["active_topic_prompt"], prompt)
+            self.assertEqual(after["continuation_count"], 1)
+            self.assertEqual(after["worklog_started_prompt_hash"], expected_worklog_hash)
+            self.assertGreaterEqual(after["turn_tool_calls"], 3)
+
+    def test_empty_last_user_input_preserves_workflow_lock_and_hard_halt(self):
+        from lib.gate import _sync_turn_state, handle_pre_tool_use
+        from lib.state import prompt_hash
+        from lib.supervisor import lock_workflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, cfg, store, judge = self._setup_env(tmp)
+            app_file = repo / "app.py"
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            prompt = "Update app.py carefully"
+
+            st = store.load_session("c-empty-lock")
+            st["last_prompt_hash"] = prompt_hash(prompt)
+            st["active_topic_prompt"] = prompt
+            st["touched_files"] = ["app.py"]
+            st["turn_tool_calls"] = 2
+            store.save_session("c-empty-lock", st)
+            lock_workflow(store, "c-empty-lock", "gemini-3.5-flash-lite failed twice", prompt=prompt)
+
+            synced = _sync_turn_state(store, "c-empty-lock", "")
+            self.assertTrue(synced["workflow_locked"])
+            self.assertEqual(synced["last_prompt_hash"], prompt_hash(prompt))
+            self.assertEqual(synced["touched_files"], ["app.py"])
+
+            synced["awaiting_answer"] = True
+            store.save_session("c-empty-lock", synced)
+            blocked = handle_pre_tool_use(
+                {
+                    "conversationId": "c-empty-lock",
+                    "cwd": str(repo),
+                    "lastUserInput": "",
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(app_file), "Target": "x = 1"}},
+                },
+                cfg,
+                store,
+                judge,
+            )
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("[JudgeGuard HARD HALT]", blocked["reason"])
+            self.assertTrue(store.load_session("c-empty-lock")["workflow_locked"])
+
 
 class TestLogger(unittest.TestCase):
     def test_post_tool_use_tracks_touched_files_and_logs_zero_network(self):
@@ -2045,6 +2169,339 @@ class TestFailSafeSupervisor(unittest.TestCase):
         self.assertIn("1/1", why1)
         self.assertFalse(allow2)
         self.assertIn("Retry limit", why2)
+
+
+class TestAuditUpgrades20261221(unittest.TestCase):
+    def test_no_workspace_isolation_across_config_grounding_logger_and_stop(self):
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from lib.config import load_config
+        from lib.gate import extract_grounding
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import extract_touched_files, handle_post_tool_use
+        from lib.state import NvmeStore, resolve_workspace_cwd
+
+        self.assertIsNone(resolve_workspace_cwd({}))
+        self.assertIsNone(resolve_workspace_cwd({"cwd": "", "workspacePaths": []}))
+        self.assertIsNone(resolve_workspace_cwd({"cwd": "   ", "workspacePaths": [""]}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_plugin = root / "plugin"
+            fake_plugin.mkdir()
+            (fake_plugin / ".judgeguard.json").write_text('{"cloud_model": "bad-override"}', encoding="utf-8")
+            (fake_plugin / ".env").write_text("GEMINI_API_KEY=plugin_secret\n", encoding="utf-8")
+            (fake_plugin / "WORK_LOG.md").write_text("# Plugin Log\n", encoding="utf-8")
+            subprocess.run(["git", "init", str(fake_plugin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(fake_plugin), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(fake_plugin), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(fake_plugin), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(fake_plugin), "commit", "-m", "init"], check=True, capture_output=True)
+
+            abs_file = root / "notes.md"
+            abs_file.write_text("# Notes\n", encoding="utf-8")
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(fake_plugin)
+                cfg = load_config(cwd=None, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_OPENWEBUI_ENV": str(root / "missing.env")})
+                self.assertEqual(cfg.cloud_model, "gemini-3.5-flash-lite")
+                self.assertEqual(cfg.api_keys, ())
+
+                g_rel = extract_grounding(None, "edit_file", {"Path": "WORK_LOG.md"})
+                self.assertEqual(g_rel, {"cwd": "", "workspace_active": False})
+                self.assertNotIn("git_branch", g_rel)
+                self.assertNotIn("target_path", g_rel)
+
+                g_abs = extract_grounding(None, "edit_file", {"Path": str(abs_file)})
+                self.assertFalse(g_abs["workspace_active"])
+                self.assertTrue(g_abs["target_exists"])
+                self.assertEqual(extract_touched_files("write_file", {"Path": "rel.py"}, None), [])
+                self.assertEqual(extract_touched_files("write_file", {"Path": str(abs_file)}, None), [str(abs_file.resolve())])
+
+                store = NvmeStore(cfg.nvme_dir)
+                store.init_storage()
+                judge = HybridLLMJudge(cfg)
+                handle_post_tool_use(
+                    {
+                        "conversationId": "no-ws-1",
+                        "cwd": "",
+                        "workspacePaths": [],
+                        "lastUserInput": "Check printer",
+                        "stepIdx": 1,
+                        "toolCall": {"name": "write_file", "args": {"Path": str(abs_file)}},
+                    },
+                    cfg,
+                    store,
+                )
+                with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "codex", "authoritative": True}) as ev:
+                    res = handle_stop(
+                        {
+                            "conversationId": "no-ws-1",
+                            "cwd": "",
+                            "workspacePaths": [],
+                            "lastUserInput": "Check printer",
+                            "terminationReason": "NO_TOOL_CALL",
+                            "continuationActive": False,
+                        },
+                        cfg,
+                        store,
+                        judge,
+                    )
+                self.assertEqual(res, {})
+                self.assertEqual(ev.call_args.args[0]["grounding"], {"cwd": "", "workspace_active": False})
+                self.assertEqual((fake_plugin / "WORK_LOG.md").read_text(encoding="utf-8"), "# Plugin Log\n")
+                commit_count = subprocess.run(["git", "-C", str(fake_plugin), "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(commit_count, "1")
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_bound_prompt_text_preserves_head_and_tail(self):
+        from lib.llm_judge import bound_prompt_text, build_judge_payload
+
+        self.assertEqual(bound_prompt_text("  short   prompt\nline2  "), "short prompt line2")
+        self.assertEqual(len(bound_prompt_text("x" * 50, max_chars=12)), 12)
+        tail_constraint = "DO NOT EDIT judge_guard.py; write only to /tmp/report.md"
+        long_prompt = ("/audit Start checking JudgeGuard state carefully. " * 25) + tail_constraint
+        self.assertGreater(len(long_prompt), 1200)
+        bounded = bound_prompt_text(long_prompt, max_chars=900)
+        self.assertLessEqual(len(bounded), 900)
+        self.assertIn("/audit Start checking JudgeGuard", bounded)
+        self.assertIn(" ... ", bounded)
+        self.assertIn(tail_constraint, bounded)
+        payload = build_judge_payload(long_prompt, [], {}, {})
+        self.assertLessEqual(len(payload["user_prompt"]), 900)
+        self.assertIn(tail_constraint, payload["user_prompt"])
+
+    def test_substantive_slash_task_updates_topic_and_preserves_shortcut_behavior(self):
+        from unittest.mock import patch
+        from lib.gate import _sync_turn_state, handle_pre_tool_use, resolve_effective_prompt
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+
+            st = _sync_turn_state(store, "c-slash", "Refactor authentication middleware")
+            st["clarified"] = True
+            store.save_session("c-slash", st)
+
+            # Short UI shortcut keeps previous active topic
+            st_short = _sync_turn_state(store, "c-slash", "/compact")
+            self.assertEqual(st_short["active_topic_prompt"], "Refactor authentication middleware")
+            self.assertEqual(
+                resolve_effective_prompt({"conversationId": "c-slash", "lastUserInput": "/compact"}, st_short, store),
+                "Refactor authentication middleware",
+            )
+
+            # Substantive slash command replaces stale topic while still bypassing Question Gate
+            new_cmd = "/implement Add Redis cache for billing invoice lookups"
+            st_new = _sync_turn_state(store, "c-slash", new_cmd)
+            self.assertEqual(st_new["active_topic_prompt"], new_cmd)
+            self.assertEqual(
+                resolve_effective_prompt({"conversationId": "c-slash", "lastUserInput": new_cmd}, st_new, store),
+                new_cmd,
+            )
+            seen = {}
+            with patch.object(judge, "evaluate_step", side_effect=lambda p: (seen.update(p), {"ok": True, "why": "", "backend": "cloud", "authoritative": True})[1]):
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "c-slash",
+                        "cwd": str(repo),
+                        "lastUserInput": new_cmd,
+                        "toolCall": {"name": "write_file", "args": {"Path": str(repo / "cache.py"), "Content": "x=1\n"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(res, {"decision": "allow"})
+            self.assertEqual(seen["user_prompt"], new_cmd)
+
+    def test_safe_read_cmd_alignment_and_mutation_guards(self):
+        from lib.gate import classify_tool
+
+        for cmd in (
+            "python3 -m unittest discover -s tests",
+            "python3 -m py_compile lib/gate.py",
+            "ruff check plugins/",
+            "mypy src/",
+            "node --check scripts/model_mcp.mjs",
+            "node --test",
+        ):
+            self.assertEqual(classify_tool("run_command", {"CommandLine": cmd}), "read_only", f"Expected read_only: {cmd}")
+        for cmd in (
+            "ruff check --fix plugins/",
+            "python3 -c 'print(1)'",
+            "node -e 'console.log(1)'",
+        ):
+            self.assertEqual(classify_tool("run_command", {"CommandLine": cmd}), "mutating", f"Expected mutating: {cmd}")
+
+    def test_guardian_continue_runs_codex_stop_and_reloads_fresh_retry_count(self):
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.guardian_bridge import resolve_guardian_hooks_dir
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        if not (resolve_guardian_hooks_dir() / "hook_guardian.py").is_file():
+            self.skipTest("Installed judge-guard plugin not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+
+            st = store.load_session("g-codex-next")
+            st["clarified"] = True
+            st["gemini_retry_count"] = 1
+            store.save_session("g-codex-next", st)
+
+            handle_post_tool_use(
+                {
+                    "conversationId": "g-codex-next",
+                    "cwd": str(repo),
+                    "stepIdx": 1,
+                    "lastUserInput": "Fix app.py",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo / "app.py")}},
+                },
+                cfg,
+                store,
+            )
+            with patch.object(judge, "evaluate_stop", return_value={"ok": True, "why": "", "backend": "codex", "authoritative": True}) as ev:
+                first_stop = handle_stop(
+                    {"conversationId": "g-codex-next", "cwd": str(repo), "executionNum": 0, "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Fix app.py"},
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(first_stop["decision"], "continue")
+                self.assertTrue(store.load_session("g-codex-next")["guardian_continue_pending"])
+                ev.assert_not_called()
+
+                handle_post_tool_use(
+                    {
+                        "conversationId": "g-codex-next",
+                        "cwd": str(repo),
+                        "stepIdx": 2,
+                        "lastUserInput": "Fix app.py",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                    },
+                    cfg,
+                    store,
+                )
+                # No manual continuation_count reset required!
+                second_stop = handle_stop(
+                    {"conversationId": "g-codex-next", "cwd": str(repo), "executionNum": 1, "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Fix app.py"},
+                    cfg,
+                    store,
+                    judge,
+                )
+                self.assertEqual(second_stop, {})
+                ev.assert_called_once()
+                after = store.load_session("g-codex-next")
+                self.assertFalse(after["guardian_continue_pending"])
+                self.assertEqual(after["gemini_retry_count"], 0)
+
+    def test_verdict_telemetry_mirrors_high_signal_events_isolated(self):
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tdir = root / "telemetry"
+            store = NvmeStore(root / "nvme", telemetry_dir=tdir)
+            store.record_verdict("c-mir", "write_file", "ALLOW", "ok", "cloud")
+            store.record_verdict("c-mir", "edit_file", "DENY", "drift detected", "cloud")
+            store.record_verdict("c-mir", "supervisor", "HALT", "failed twice", "deterministic_watchdog")
+
+            events_file = tdir / "live_events.jsonl"
+            self.assertTrue(events_file.is_file())
+            rows = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([r["outcome"] for r in rows], ["DENY", "HALT"])
+            self.assertEqual(rows[1]["hookEvent"], "Supervisor")
+
+    def test_hook_guardian_append_cmd_streak_and_path_suffix(self):
+        from lib.guardian_bridge import load_hook_guardian_module, resolve_guardian_hooks_dir
+
+        hooks_dir = resolve_guardian_hooks_dir()
+        if not (hooks_dir / "hook_guardian.py").is_file():
+            self.skipTest("Installed judge-guard plugin not present")
+        mod = load_hook_guardian_module(hooks_dir=hooks_dir)
+        guardian = mod.HookGuardian()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app").mkdir()
+            (root / "lib").mkdir()
+            app_cfg = root / "app" / "config.py"
+            lib_cfg = root / "lib" / "config.py"
+            app_cfg.write_text("A = 1\n", encoding="utf-8")
+            lib_cfg.write_text("B = 2\n", encoding="utf-8")
+            tx = root / "tx.jsonl"
+            tx.write_text(json.dumps({"tool": "read_file", "path": str(app_cfg)}) + "\n", encoding="utf-8")
+
+            self.assertTrue(mod._transcript_mentions_read(str(tx), mod.normalize_path(str(app_cfg))))
+            self.assertFalse(mod._transcript_mentions_read(str(tx), mod.normalize_path(str(lib_cfg))))
+
+            # Append=True on unread non-empty file must be denied
+            deny_append = guardian.handle(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "hg-up",
+                    "artifactDirectoryPath": str(root / "art"),
+                    "cwd": str(root),
+                    "toolCall": {"name": "write_file", "args": {"Path": str(lib_cfg), "Append": True, "Content": "C = 3\n"}},
+                }
+            )
+            self.assertEqual(deny_append["decision"], "deny")
+
+            # Two unrelated failing shell commands must NOT share a streak or trigger Loop Breaker
+            guardian.handle(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "hg-up",
+                    "artifactDirectoryPath": str(root / "art"),
+                    "cwd": str(root),
+                    "error": "exit 1",
+                    "toolCall": {"id": "cmd1", "name": "run_command", "args": {"CommandLine": "ls /missing_one"}},
+                }
+            )
+            guardian.handle(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "hg-up",
+                    "artifactDirectoryPath": str(root / "art"),
+                    "cwd": str(root),
+                    "error": "exit 2",
+                    "toolCall": {"id": "cmd2", "name": "run_command", "args": {"CommandLine": "grep foo /missing_two"}},
+                }
+            )
+            pre_inv = guardian.handle(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "hg-up",
+                    "artifactDirectoryPath": str(root / "art"),
+                    "cwd": str(root),
+                    "invocationNum": 1,
+                    "initialNumSteps": 5,
+                }
+            )
+            self.assertEqual(pre_inv.get("injectSteps", []), [])
 
 
 if __name__ == "__main__":

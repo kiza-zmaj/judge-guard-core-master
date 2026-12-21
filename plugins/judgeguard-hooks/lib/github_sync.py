@@ -12,9 +12,9 @@ from typing import Any
 from lib.config import JudgeConfig, load_config
 from lib.gate import _git_branch, _prompt_hash, resolve_effective_prompt, tail_transcript
 from lib.guardian_bridge import validate as validate_guardian
-from lib.llm_judge import HybridLLMJudge, build_judge_payload
+from lib.llm_judge import HybridLLMJudge, bound_prompt_text, build_judge_payload
 from lib.logger import append_worklog_entry
-from lib.state import NvmeStore, resolve_cwd
+from lib.state import NvmeStore, resolve_workspace_cwd
 from lib.supervisor import (
     check_workflow_lock,
     format_halt_alert,
@@ -270,31 +270,35 @@ def handle_stop(
     """Audit final turn coherence BEFORE updating WORK_LOG, committing turn files, and syncing."""
     conv_id = str(payload.get("conversationId") or "default")
     prompt = str(payload.get("lastUserInput") or "")
-    cwd = resolve_cwd(payload)
+    cwd = resolve_workspace_cwd(payload)
     session = store.load_session(conv_id)
     if prompt and not session.get("active_topic_prompt"):
-        session["active_topic_prompt"] = prompt[:400]
+        session["active_topic_prompt"] = bound_prompt_text(prompt)
     p_hash = _prompt_hash(prompt)
     if not session.get("last_prompt_hash"):
         session["last_prompt_hash"] = p_hash
 
     term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
-    worklog_path = cwd / "WORK_LOG.md"
-    wl_enabled = worklog_path.is_file() or (cwd / ".judgeguard.json").is_file() or cfg.auto_commit == "all"
+    worklog_path = (cwd / "WORK_LOG.md") if cwd is not None else None
+    wl_enabled = bool(
+        cwd is not None
+        and worklog_path is not None
+        and (worklog_path.is_file() or (cwd / ".judgeguard.json").is_file() or cfg.auto_commit == "all")
+    )
 
     if term_reason != "NO_TOOL_CALL":
         if term_reason == "ERROR":
             status, watch_res = handle_turn_error_watchdog(payload, store, judge, prompt)
             if status == "retry":
-                if wl_enabled:
+                if wl_enabled and worklog_path is not None:
                     append_worklog_entry(worklog_path, f"🟡 Retrying ({term_reason}): {str(payload.get('error') or '')[:100]}")
                 return watch_res
             if status == "halted":
-                if wl_enabled:
+                if wl_enabled and worklog_path is not None:
                     append_worklog_entry(worklog_path, f"🛑 HALTED ({term_reason}): {str(payload.get('error') or '')[:100]}")
                 store.record_turn(conv_id, p_hash, "HALTED", None)
                 return watch_res
-        if term_reason == "ERROR" and wl_enabled:
+        if term_reason == "ERROR" and wl_enabled and worklog_path is not None:
             append_worklog_entry(worklog_path, f"🛑 Stopped ({term_reason}): {str(payload.get('error') or '')[:100]}")
         store.record_turn(conv_id, p_hash, term_reason, None)
         return {}
@@ -308,6 +312,9 @@ def handle_stop(
         if int(session.get("continuation_count") or 0) != 0:
             session["continuation_count"] = 0
             changed = True
+        if session.get("guardian_continue_pending"):
+            session["guardian_continue_pending"] = False
+            changed = True
         if int(session.get("gemini_retry_count") or 0) > 0 and not session.get("workflow_locked"):
             session["gemini_retry_count"] = 0
             changed = True
@@ -315,6 +322,10 @@ def handle_stop(
             store.save_session(conv_id, session)
         store.record_turn(conv_id, p_hash, "STOP_AFTER_CONTINUE", None)
         return {}
+
+    if session.get("guardian_continue_pending"):
+        session["guardian_continue_pending"] = False
+        store.save_session(conv_id, session)
 
     lock_info = check_workflow_lock(store, payload)
     if lock_info is not None:
@@ -327,7 +338,7 @@ def handle_stop(
 
     guardian_res = validate_guardian("Stop", payload, cfg)
     if guardian_res.get("decision") == "continue":
-        session["continuation_count"] = int(session.get("continuation_count") or 0) + 1
+        session["guardian_continue_pending"] = True
         store.save_session(conv_id, session)
         why = str(guardian_res.get("reason") or "[JudgeGuard Verification Reminder] Run verification checks before stopping.")
         store.record_verdict(conv_id, "Stop", "DENY", why, "hook_guardian")
@@ -336,11 +347,14 @@ def handle_stop(
     effective_prompt = resolve_effective_prompt(payload, session, store)
     trace = store.recent_workflow_trace(conv_id, limit=24)
     final_output = tail_transcript(payload.get("transcriptPath"), max_chars=4000)
-    stop_grounding: dict[str, Any] = {"cwd": str(cwd), "git_branch": _git_branch(cwd)}
-    if cwd.is_dir():
-        head_res = _run_git(cwd, "log", "-1", "--oneline", timeout=2.0)
-        if head_res.returncode == 0 and head_res.stdout.strip():
-            stop_grounding["git_head"] = head_res.stdout.strip()[:120]
+    if cwd is None:
+        stop_grounding: dict[str, Any] = {"cwd": "", "workspace_active": False}
+    else:
+        stop_grounding = {"cwd": str(cwd), "git_branch": _git_branch(cwd)}
+        if cwd.is_dir():
+            head_res = _run_git(cwd, "log", "-1", "--oneline", timeout=2.0)
+            if head_res.returncode == 0 and head_res.stdout.strip():
+                stop_grounding["git_head"] = head_res.stdout.strip()[:120]
     verdict, halted = supervise_judge_call(
         judge,
         method_name="evaluate_stop",
@@ -367,26 +381,31 @@ def handle_stop(
         locked_sess["halt_alert_dispatched"] = True
         locked_sess["continuation_count"] = int(locked_sess.get("continuation_count") or 0) + 1
         store.save_session(conv_id, locked_sess)
-        if wl_enabled:
+        if wl_enabled and worklog_path is not None:
             append_worklog_entry(worklog_path, f"🛑 HALTED (Stop): {str(verdict.get('why') or '')[:100]}")
         store.record_turn(conv_id, p_hash, "HALTED", None)
         return {"decision": "continue", "reason": format_halt_alert(str(verdict.get("why") or ""))}
 
     if not verdict.get("ok"):
-        session["continuation_count"] = int(session.get("continuation_count") or 0) + 1
-        store.save_session(conv_id, session)
+        fresh_session = store.load_session(conv_id)
+        fresh_session["continuation_count"] = int(fresh_session.get("continuation_count") or 0) + 1
+        store.save_session(conv_id, fresh_session)
         why = str(verdict.get("why") or "Turn incomplete or unverified.")
         return {"decision": "continue", "reason": f"[JudgeGuard Stop] {why}"}
 
     wrote_worklog = False
-    if wl_enabled:
+    if wl_enabled and worklog_path is not None:
         summary = " ".join((prompt or "").split())[:90] or "Agent Turn"
         append_worklog_entry(worklog_path, f"✅ Completed {summary}")
         wrote_worklog = True
 
-    sync_res = sync_turn_to_git(cwd, session, cfg, store, include_worklog=wrote_worklog)
+    fresh_session = store.load_session(conv_id)
+    if cwd is None:
+        sync_res = {"status": "no_workspace", "sha": None}
+    else:
+        sync_res = sync_turn_to_git(cwd, fresh_session, cfg, store, include_worklog=wrote_worklog)
     if sync_res.get("status") in {"committed_pushed", "committed_queued"}:
-        session["touched_files"] = []
-        store.save_session(conv_id, session)
+        fresh_session["touched_files"] = []
+        store.save_session(conv_id, fresh_session)
     store.record_turn(conv_id, p_hash, str(sync_res.get("status", "ok")), sync_res.get("sha"))
     return {}
