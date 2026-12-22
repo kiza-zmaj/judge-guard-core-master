@@ -1,0 +1,9 @@
+# Runtime secrets, configs, backups, and bytecode
+auth.json
+model_config.json
+.env
+.env.*
+*.bak
+__pycache__/
+*.pyc
+*.pyo

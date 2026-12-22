@@ -301,6 +301,8 @@ def _sync_turn_state(store: NvmeStore, conv_id: str, prompt: str) -> dict[str, A
     session["last_prompt_hash"] = new_hash
     session["continuation_count"] = 0
     session["guardian_continue_pending"] = False
+    session["stop_phase"] = ""
+    session["codex_stop_denies"] = 0
     session["touched_files"] = []
     session["turn_tool_calls"] = 0
     session["worklog_started_prompt_hash"] = ""
@@ -579,9 +581,14 @@ def handle_pre_tool_use(
         store.save_session(conv_id, session)
         return {"decision": "allow"}
 
+    telemetry_ctx = {
+        "goal": bound_prompt_text(session.get("active_topic_prompt") or prompt, max_chars=160),
+        "modelName": str(payload.get("modelName") or "").strip(),
+        "cwd": str(cwd) if cwd is not None else "",
+    }
     if lock_info is not None:
         reason = format_halt_alert(lock_info["halt_reason"])
-        store.record_verdict(conv_id, tool_name, "DENY", reason, "supervisor_halt")
+        store.record_verdict(conv_id, tool_name, "DENY", reason, "supervisor_halt", context=telemetry_ctx)
         return {"decision": "deny", "reason": reason}
 
     is_subagent = bool(payload.get("parentConversationId"))
@@ -594,13 +601,13 @@ def handle_pre_tool_use(
         and not (session.get("active_topic_prompt") and is_hook_continuation(prompt))
     ):
         reason = "[JudgeGuard] Clarify ambiguous task scope with `ask_question` before mutating actions."
-        store.record_verdict(conv_id, tool_name, "DENY", reason, "gate")
+        store.record_verdict(conv_id, tool_name, "DENY", reason, "gate", context=telemetry_ctx)
         return {"decision": "deny", "reason": reason}
 
     guardian_res = validate_guardian("PreToolUse", payload, cfg)
     if guardian_res.get("decision") == "deny":
         reason = str(guardian_res.get("reason") or "[JudgeGuard] Blocked by HookGuardian.")
-        store.record_verdict(conv_id, tool_name, "DENY", reason, "hook_guardian")
+        store.record_verdict(conv_id, tool_name, "DENY", reason, "hook_guardian", context=telemetry_ctx)
         return {"decision": "deny", "reason": reason}
 
     action_summary = _summarize_action(tool_name, args)
@@ -609,11 +616,12 @@ def handle_pre_tool_use(
     if kind == "read_only":
         if repeats_failed:
             reason = f"[JudgeGuard] Repeated failed read step without adjustment ({action_summary[:80]})."
-            store.record_verdict(conv_id, tool_name, "DENY", reason, "gate_retry_guard")
+            store.record_verdict(conv_id, tool_name, "DENY", reason, "gate_retry_guard", context=telemetry_ctx)
             return {"decision": "deny", "reason": reason}
         return {"decision": "allow"}
 
     effective_prompt = resolve_effective_prompt(payload, session, store)
+    telemetry_ctx["goal"] = bound_prompt_text(effective_prompt, max_chars=160)
     grounding = extract_grounding(cwd, tool_name, args)
     grounding["clarified"] = bool(session.get("clarified") or is_subagent)
     if repeats_failed:
@@ -626,6 +634,7 @@ def handle_pre_tool_use(
         store=store,
         conv_id=conv_id,
         prompt=effective_prompt,
+        telemetry_context=telemetry_ctx,
     )
 
     store.record_verdict(
@@ -634,6 +643,7 @@ def handle_pre_tool_use(
         "ALLOW" if verdict.get("ok") else "DENY",
         str(verdict.get("why", "")),
         str(verdict.get("backend", "")),
+        context=telemetry_ctx,
     )
     if verdict.get("ok"):
         return {"decision": "allow"}

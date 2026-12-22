@@ -1,0 +1,16 @@
+{
+  "name": "judge-guard",
+  "displayName": "JudgeGuard Anti-Hallucination Guardian",
+  "description": "Deterministic anti-hallucination, read-before-edit, context-drift, and verification hooks with a live Antigravity monitoring sidecar and MCP App.",
+  "version": "2.3.0",
+  "logo": "assets/logo.svg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kiza-zmaj/judge-guard-core-master"
+  },
+  "suggestedPrompts": [
+    "Verify my workspace files and run the JudgeGuard hook test suite",
+    "Check whether any recent edits are missing verification checks",
+    "Explain how JudgeGuard hooks prevent hallucinations and context drift"
+  ]
+}

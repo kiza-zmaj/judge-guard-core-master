@@ -19,6 +19,7 @@ from lib.supervisor import (
     check_workflow_lock,
     format_halt_alert,
     handle_turn_error_watchdog,
+    lock_workflow,
     supervise_judge_call,
 )
 
@@ -307,13 +308,29 @@ def handle_stop(
         store.record_turn(conv_id, p_hash, "AWAIT_IDLE", None)
         return {}
 
-    if bool(payload.get("continuationActive")) or int(session.get("continuation_count") or 0) >= 1:
+    stop_phase = str(session.get("stop_phase") or "")
+    guardian_pending = bool(session.get("guardian_continue_pending")) or stop_phase == "guardian_pending"
+    is_post_guardian_stop = (
+        guardian_pending
+        and int(session.get("continuation_count") or 0) == 0
+        and not session.get("workflow_locked")
+    )
+    is_correction_verify = (
+        stop_phase == "correction_required"
+        and not session.get("workflow_locked")
+    )
+    if not is_post_guardian_stop and not is_correction_verify and (
+        bool(payload.get("continuationActive")) or int(session.get("continuation_count") or 0) >= 1
+    ):
         changed = False
         if int(session.get("continuation_count") or 0) != 0:
             session["continuation_count"] = 0
             changed = True
         if session.get("guardian_continue_pending"):
             session["guardian_continue_pending"] = False
+            changed = True
+        if session.get("stop_phase") and not session.get("workflow_locked"):
+            session["stop_phase"] = ""
             changed = True
         if int(session.get("gemini_retry_count") or 0) > 0 and not session.get("workflow_locked"):
             session["gemini_retry_count"] = 0
@@ -323,8 +340,10 @@ def handle_stop(
         store.record_turn(conv_id, p_hash, "STOP_AFTER_CONTINUE", None)
         return {}
 
-    if session.get("guardian_continue_pending"):
+    if session.get("guardian_continue_pending") or stop_phase == "guardian_pending":
         session["guardian_continue_pending"] = False
+        if session.get("stop_phase") == "guardian_pending":
+            session["stop_phase"] = ""
         store.save_session(conv_id, session)
 
     lock_info = check_workflow_lock(store, payload)
@@ -339,12 +358,18 @@ def handle_stop(
     guardian_res = validate_guardian("Stop", payload, cfg)
     if guardian_res.get("decision") == "continue":
         session["guardian_continue_pending"] = True
+        session["stop_phase"] = "guardian_pending"
         store.save_session(conv_id, session)
         why = str(guardian_res.get("reason") or "[JudgeGuard Verification Reminder] Run verification checks before stopping.")
-        store.record_verdict(conv_id, "Stop", "DENY", why, "hook_guardian")
+        store.record_verdict(conv_id, "Stop", "STOP_CONTINUE", why, "hook_guardian")
         return {"decision": "continue", "reason": why}
 
     effective_prompt = resolve_effective_prompt(payload, session, store)
+    telemetry_ctx = {
+        "goal": bound_prompt_text(effective_prompt, max_chars=160),
+        "modelName": str(payload.get("modelName") or "").strip(),
+        "cwd": str(cwd) if cwd is not None else "",
+    }
     trace = store.recent_workflow_trace(conv_id, limit=24)
     final_output = tail_transcript(payload.get("transcriptPath"), max_chars=4000)
     if cwd is None:
@@ -367,6 +392,7 @@ def handle_stop(
         store=store,
         conv_id=conv_id,
         prompt=effective_prompt,
+        telemetry_context=telemetry_ctx,
     )
     store.record_verdict(
         conv_id,
@@ -374,10 +400,13 @@ def handle_stop(
         "ALLOW" if verdict.get("ok") else "DENY",
         str(verdict.get("why", "")),
         str(verdict.get("backend", "")),
+        context=telemetry_ctx,
     )
 
     if halted:
         locked_sess = store.load_session(conv_id)
+        locked_sess["stop_phase"] = "halted"
+        locked_sess["guardian_continue_pending"] = False
         locked_sess["halt_alert_dispatched"] = True
         locked_sess["continuation_count"] = int(locked_sess.get("continuation_count") or 0) + 1
         store.save_session(conv_id, locked_sess)
@@ -388,10 +417,42 @@ def handle_stop(
 
     if not verdict.get("ok"):
         fresh_session = store.load_session(conv_id)
-        fresh_session["continuation_count"] = int(fresh_session.get("continuation_count") or 0) + 1
-        store.save_session(conv_id, fresh_session)
         why = str(verdict.get("why") or "Turn incomplete or unverified.")
+        prev_denies = int(fresh_session.get("codex_stop_denies") or 0)
+        if prev_denies >= 1:
+            halt_msg = f"Stop verification failed after correction ({why})"
+            locked = lock_workflow(store, conv_id, halt_msg, prompt=effective_prompt, context=telemetry_ctx)
+            locked["stop_phase"] = "halted"
+            locked["codex_stop_denies"] = prev_denies + 1
+            locked["guardian_continue_pending"] = False
+            locked["halt_alert_dispatched"] = True
+            locked["continuation_count"] = int(locked.get("continuation_count") or 0) + 1
+            store.save_session(conv_id, locked)
+            if wl_enabled and worklog_path is not None:
+                append_worklog_entry(worklog_path, f"🛑 HALTED (Stop): {halt_msg[:100]}")
+            store.record_turn(conv_id, p_hash, "HALTED", None)
+            return {"decision": "continue", "reason": format_halt_alert(halt_msg)}
+
+        fresh_session["stop_phase"] = "correction_required"
+        fresh_session["codex_stop_denies"] = 1
+        fresh_session["guardian_continue_pending"] = False
+        fresh_session["continuation_count"] = 1
+        store.save_session(conv_id, fresh_session)
+        store.record_turn(conv_id, p_hash, "CORRECTION_REQUIRED", None)
         return {"decision": "continue", "reason": f"[JudgeGuard Stop] {why}"}
+
+    fresh_session = store.load_session(conv_id)
+    if (
+        fresh_session.get("stop_phase")
+        or fresh_session.get("codex_stop_denies")
+        or fresh_session.get("guardian_continue_pending")
+        or fresh_session.get("continuation_count")
+    ):
+        fresh_session["stop_phase"] = ""
+        fresh_session["codex_stop_denies"] = 0
+        fresh_session["guardian_continue_pending"] = False
+        fresh_session["continuation_count"] = 0
+        store.save_session(conv_id, fresh_session)
 
     wrote_worklog = False
     if wl_enabled and worklog_path is not None:
@@ -399,7 +460,6 @@ def handle_stop(
         append_worklog_entry(worklog_path, f"✅ Completed {summary}")
         wrote_worklog = True
 
-    fresh_session = store.load_session(conv_id)
     if cwd is None:
         sync_res = {"status": "no_workspace", "sha": None}
     else:

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "models": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/model_mcp.mjs"
+      ]
+    }
+  }
+}
