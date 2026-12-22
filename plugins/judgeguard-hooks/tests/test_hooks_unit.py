@@ -2405,9 +2405,9 @@ class TestAuditUpgrades20261221(unittest.TestCase):
                     cfg,
                     store,
                 )
-                # No manual continuation_count reset required!
+                # Antigravity sends continuationActive=True after Stop #1 continue
                 second_stop = handle_stop(
-                    {"conversationId": "g-codex-next", "cwd": str(repo), "executionNum": 1, "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Fix app.py"},
+                    {"conversationId": "g-codex-next", "cwd": str(repo), "executionNum": 1, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py"},
                     cfg,
                     store,
                     judge,
@@ -2416,7 +2416,205 @@ class TestAuditUpgrades20261221(unittest.TestCase):
                 ev.assert_called_once()
                 after = store.load_session("g-codex-next")
                 self.assertFalse(after["guardian_continue_pending"])
+                self.assertEqual(after["stop_phase"], "")
+                self.assertEqual(after["codex_stop_denies"], 0)
                 self.assertEqual(after["gemini_retry_count"], 0)
+
+    def test_full_guardian_codex_correction_final_verify_and_commit(self):
+        import sqlite3
+        import subprocess
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.guardian_bridge import resolve_guardian_hooks_dir
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        if not (resolve_guardian_hooks_dir() / "hook_guardian.py").is_file():
+            self.skipTest("Installed judge-guard plugin not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "feat/lifecycle", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            tdir = root / "telemetry"
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1", "JUDGEGUARD_TELEMETRY_DIR": str(tdir)})
+            store = NvmeStore(cfg.nvme_dir, telemetry_dir=tdir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+
+            st = store.load_session("full-cycle-ok")
+            st["clarified"] = True
+            store.save_session("full-cycle-ok", st)
+
+            handle_post_tool_use(
+                {
+                    "conversationId": "full-cycle-ok",
+                    "cwd": str(repo),
+                    "stepIdx": 1,
+                    "lastUserInput": "Fix app.py and verify",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo / "app.py")}},
+                },
+                cfg,
+                store,
+            )
+
+            seen_traces = []
+
+            def fake_stop(ctx):
+                seen_traces.append(list(ctx["workflow_trace"]))
+                if len(seen_traces) == 1:
+                    return {"ok": False, "why": "Run pytest after editing app.py", "backend": "codex", "authoritative": True}
+                return {"ok": True, "why": "", "backend": "codex", "authoritative": True}
+
+            with patch.object(judge, "evaluate_stop", side_effect=fake_stop) as ev:
+                # Stop #1: HookGuardian requests verification
+                s1 = handle_stop(
+                    {"conversationId": "full-cycle-ok", "cwd": str(repo), "executionNum": 0, "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Fix app.py and verify", "modelName": "test-model"},
+                    cfg, store, judge,
+                )
+                self.assertEqual(s1["decision"], "continue")
+                st1 = store.load_session("full-cycle-ok")
+                self.assertEqual(st1["stop_phase"], "guardian_pending")
+                self.assertTrue(st1["guardian_continue_pending"])
+                self.assertEqual(ev.call_count, 0)
+
+                # Stop #2 (continuationActive=True): First Codex audit denies
+                s2 = handle_stop(
+                    {"conversationId": "full-cycle-ok", "cwd": str(repo), "executionNum": 1, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py and verify", "modelName": "test-model"},
+                    cfg, store, judge,
+                )
+                self.assertEqual(s2, {"decision": "continue", "reason": "[JudgeGuard Stop] Run pytest after editing app.py"})
+                st2 = store.load_session("full-cycle-ok")
+                self.assertEqual(st2["stop_phase"], "correction_required")
+                self.assertEqual(st2["codex_stop_denies"], 1)
+                self.assertFalse(st2["guardian_continue_pending"])
+                self.assertEqual(ev.call_count, 1)
+                self.assertNotIn("✅ Completed", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+                self.assertEqual(subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(), base_sha)
+
+                # Agent performs corrective action (runs verification)
+                handle_post_tool_use(
+                    {
+                        "conversationId": "full-cycle-ok",
+                        "cwd": str(repo),
+                        "stepIdx": 2,
+                        "lastUserInput": "Fix app.py and verify",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                    },
+                    cfg, store,
+                )
+
+                # Stop #3 (continuationActive=True): Final Codex audit checks fresh trace and approves
+                s3 = handle_stop(
+                    {"conversationId": "full-cycle-ok", "cwd": str(repo), "executionNum": 2, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py and verify", "modelName": "test-model"},
+                    cfg, store, judge,
+                )
+                self.assertEqual(s3, {})
+                self.assertEqual(ev.call_count, 2)
+                self.assertTrue(any("python3 -m unittest" in line for line in seen_traces[1]))
+                st3 = store.load_session("full-cycle-ok")
+                self.assertEqual(st3["stop_phase"], "")
+                self.assertEqual(st3["codex_stop_denies"], 0)
+                self.assertEqual(st3["continuation_count"], 0)
+                self.assertIn("✅ Completed", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+                new_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+                self.assertNotEqual(new_sha, base_sha)
+
+            # SQLite records STOP_CONTINUE (not DENY) for Guardian; live_events.jsonl has no duplicate Guardian DENY
+            with sqlite3.connect(store.db_path) as conn:
+                verdicts = conn.execute("SELECT verdict, backend FROM verdicts WHERE conversation_id = 'full-cycle-ok' ORDER BY id").fetchall()
+            self.assertEqual(verdicts, [("STOP_CONTINUE", "hook_guardian"), ("DENY", "codex"), ("ALLOW", "codex")])
+            ev_rows = [json.loads(line) for line in (tdir / "live_events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            codex_denies = [r for r in ev_rows if r.get("target") == "codex" and r.get("outcome") == "DENY"]
+            guardian_dups = [r for r in ev_rows if r.get("target") == "hook_guardian"]
+            self.assertEqual(len(codex_denies), 1)
+            self.assertEqual(codex_denies[0]["goal"], "Fix app.py and verify")
+            self.assertEqual(codex_denies[0]["modelName"], "test-model")
+            self.assertEqual(codex_denies[0]["cwd"], str(repo))
+            self.assertIsNone(codex_denies[0]["stats"])
+            self.assertEqual(guardian_dups, [])
+
+    def test_full_guardian_codex_repeated_deny_hard_halts_without_commit(self):
+        import subprocess
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.guardian_bridge import resolve_guardian_hooks_dir
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore
+
+        if not (resolve_guardian_hooks_dir() / "hook_guardian.py").is_file():
+            self.skipTest("Installed judge-guard plugin not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "feat/halt", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+
+            cfg = load_config(cwd=repo, env={"JG_NVME_DIR": str(root / "nvme"), "JG_API_KEYS": "k1"})
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+            st = store.load_session("full-cycle-halt")
+            st["clarified"] = True
+            store.save_session("full-cycle-halt", st)
+
+            handle_post_tool_use(
+                {
+                    "conversationId": "full-cycle-halt",
+                    "cwd": str(repo),
+                    "stepIdx": 1,
+                    "lastUserInput": "Fix app.py and verify",
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo / "app.py")}},
+                },
+                cfg, store,
+            )
+
+            with patch.object(judge, "evaluate_stop", return_value={"ok": False, "why": "Tests still missing", "backend": "codex", "authoritative": True}) as ev:
+                # Stop #1: Guardian reminder
+                s1 = handle_stop({"conversationId": "full-cycle-halt", "cwd": str(repo), "executionNum": 0, "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "lastUserInput": "Fix app.py and verify"}, cfg, store, judge)
+                self.assertEqual(s1["decision"], "continue")
+                # Stop #2: First Codex deny -> correction_required
+                s2 = handle_stop({"conversationId": "full-cycle-halt", "cwd": str(repo), "executionNum": 1, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py and verify"}, cfg, store, judge)
+                self.assertIn("[JudgeGuard Stop]", s2["reason"])
+                # Stop #3: Second Codex deny -> HARD HALT, no Completed, no commit
+                s3 = handle_stop({"conversationId": "full-cycle-halt", "cwd": str(repo), "executionNum": 2, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py and verify"}, cfg, store, judge)
+                self.assertEqual(s3["decision"], "continue")
+                self.assertIn("[JudgeGuard HARD HALT]", s3["reason"])
+                st3 = store.load_session("full-cycle-halt")
+                self.assertTrue(st3["workflow_locked"])
+                self.assertEqual(st3["stop_phase"], "halted")
+                self.assertEqual(st3["codex_stop_denies"], 2)
+                self.assertEqual(ev.call_count, 2)
+                self.assertNotIn("✅ Completed", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+                self.assertIn("🛑 HALTED (Stop)", (repo / "WORK_LOG.md").read_text(encoding="utf-8"))
+                self.assertEqual(subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(), base_sha)
+
+                # Stop #4: Terminates cleanly (no infinite loop, no 3rd Codex call)
+                s4 = handle_stop({"conversationId": "full-cycle-halt", "cwd": str(repo), "executionNum": 3, "terminationReason": "NO_TOOL_CALL", "continuationActive": True, "lastUserInput": "Fix app.py and verify"}, cfg, store, judge)
+                self.assertEqual(s4, {})
+                self.assertEqual(ev.call_count, 2)
+                self.assertTrue(store.load_session("full-cycle-halt")["workflow_locked"])
 
     def test_verdict_telemetry_mirrors_high_signal_events_isolated(self):
         from lib.state import NvmeStore
@@ -2426,14 +2624,28 @@ class TestAuditUpgrades20261221(unittest.TestCase):
             tdir = root / "telemetry"
             store = NvmeStore(root / "nvme", telemetry_dir=tdir)
             store.record_verdict("c-mir", "write_file", "ALLOW", "ok", "cloud")
-            store.record_verdict("c-mir", "edit_file", "DENY", "drift detected", "cloud")
+            store.record_verdict("c-mir", "edit_file", "DENY", "blocked by guardian", "hook_guardian")
+            store.record_verdict("c-mir", "Stop", "STOP_CONTINUE", "run checks", "hook_guardian")
+            store.record_verdict(
+                "c-mir", "edit_file", "DENY", "drift detected", "cloud",
+                context={"goal": "Fix auth", "modelName": "gemini-3.5-flash-lite", "cwd": "/tmp/ws"},
+            )
             store.record_verdict("c-mir", "supervisor", "HALT", "failed twice", "deterministic_watchdog")
 
             events_file = tdir / "live_events.jsonl"
             self.assertTrue(events_file.is_file())
             rows = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual([r["outcome"] for r in rows], ["DENY", "HALT"])
+            self.assertEqual(rows[0]["goal"], "Fix auth")
+            self.assertEqual(rows[0]["modelName"], "gemini-3.5-flash-lite")
+            self.assertEqual(rows[0]["cwd"], "/tmp/ws")
+            self.assertIsNone(rows[0]["stats"])
+            self.assertEqual(rows[0]["source"], "sqlite_verdict")
             self.assertEqual(rows[1]["hookEvent"], "Supervisor")
+            self.assertIsNone(rows[1]["goal"])
+            self.assertIsNone(rows[1]["modelName"])
+            self.assertIsNone(rows[1]["cwd"])
+            self.assertIsNone(rows[1]["stats"])
 
     def test_hook_guardian_append_cmd_streak_and_path_suffix(self):
         from lib.guardian_bridge import load_hook_guardian_module, resolve_guardian_hooks_dir

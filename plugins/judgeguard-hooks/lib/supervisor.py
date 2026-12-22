@@ -44,6 +44,9 @@ def clear_lock_fields(session: dict[str, Any]) -> None:
     session["halt_alert_dispatched"] = False
     session["gemini_retry_count"] = 0
     session["continuation_count"] = 0
+    session["guardian_continue_pending"] = False
+    session["stop_phase"] = ""
+    session["codex_stop_denies"] = 0
 
 
 def should_unlock_on_prompt(
@@ -83,17 +86,26 @@ def check_workflow_lock(store: NvmeStore, payload: dict[str, Any]) -> dict[str, 
     return None
 
 
-def lock_workflow(store: NvmeStore, conv_id: str, reason: str, prompt: str = "") -> dict[str, Any]:
+def lock_workflow(
+    store: NvmeStore,
+    conv_id: str,
+    reason: str,
+    prompt: str = "",
+    *,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Persist HARD HALT workflow lock onto NVMe and record audit verdict."""
     sess = store.load_session(conv_id)
     clean_reason = " ".join((reason or "Judge failed primary and supervised retry").split())[:240]
     sess["workflow_locked"] = True
+    sess["stop_phase"] = "halted"
+    sess["guardian_continue_pending"] = False
     sess["gemini_retry_count"] = MAX_RETRIES + 1
     sess["halt_reason"] = clean_reason
     sess["halt_prompt_hash"] = prompt_hash(prompt)
     sess["halt_alert_dispatched"] = False
     store.save_session(conv_id, sess)
-    store.record_verdict(conv_id, "supervisor", "HALT", clean_reason, "deterministic_watchdog")
+    store.record_verdict(conv_id, "supervisor", "HALT", clean_reason, "deterministic_watchdog", context=context)
     return sess
 
 
@@ -126,6 +138,7 @@ def supervise_judge_call(
     store: NvmeStore,
     conv_id: str,
     prompt: str,
+    telemetry_context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Run primary judge call with max 1 deterministic retry, locking workflow on 2nd failure (no fallback)."""
     eval_fn: Callable[[dict[str, Any]], dict[str, Any]] = getattr(judge, method_name)
@@ -141,7 +154,9 @@ def supervise_judge_call(
     sess = store.load_session(conv_id)
     retry_count = int(sess.get("gemini_retry_count") or 0)
 
-    store.record_verdict(conv_id, method_name, "PRIMARY_FAIL", first_why, "deterministic_watchdog")
+    store.record_verdict(
+        conv_id, method_name, "PRIMARY_FAIL", first_why, "deterministic_watchdog", context=telemetry_context
+    )
     allow_retry, wd_why = consult_deterministic_watchdog(
         stage=method_name,
         failure_reason=first_why,
@@ -150,7 +165,7 @@ def supervise_judge_call(
     )
     if not allow_retry:
         halt_msg = f"{target_label} failed ({first_why}); watchdog halted ({wd_why})"
-        lock_workflow(store, conv_id, halt_msg, prompt=prompt)
+        lock_workflow(store, conv_id, halt_msg, prompt=prompt, context=telemetry_context)
         return {"ok": False, "why": halt_msg, "backend": "supervisor_halt", "authoritative": False}, True
 
     sess["gemini_retry_count"] = retry_count + 1
@@ -171,7 +186,7 @@ def supervise_judge_call(
 
     second_why = str(second.get("why") or f"{target_label} retry failed")
     halt_msg = f"{target_label} failed twice ({first_why}; retry: {second_why})"
-    lock_workflow(store, conv_id, halt_msg, prompt=prompt)
+    lock_workflow(store, conv_id, halt_msg, prompt=prompt, context=telemetry_context)
     return {"ok": False, "why": halt_msg, "backend": "supervisor_halt", "authoritative": False}, True
 
 

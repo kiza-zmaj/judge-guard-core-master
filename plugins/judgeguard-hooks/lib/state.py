@@ -119,6 +119,8 @@ class NvmeStore:
             "injected_for_prompt_hash": "",
             "continuation_count": 0,
             "guardian_continue_pending": False,
+            "stop_phase": "",
+            "codex_stop_denies": 0,
             "touched_files": [],
             "turn_tool_calls": 0,
             "worklog_started_prompt_hash": "",
@@ -227,16 +229,29 @@ class NvmeStore:
         verdict: str,
         why: str,
         backend: str,
+        context: dict[str, Any] | None = None,
     ) -> None:
-        """Mirror high-signal judge verdicts into judge-guard live_events.jsonl when configured."""
-        if self.telemetry_dir is None or verdict not in {"DENY", "PRIMARY_FAIL", "HALT", "TURN_ERROR"}:
+        """Mirror high-signal non-guardian judge verdicts into judge-guard live_events.jsonl.
+
+        SQLite `verdicts` remains the durable source of truth; live_events.jsonl is an operational
+        ring buffer. HookGuardian already emits rich events directly, so backend=="hook_guardian"
+        is skipped here to prevent duplicate entries. Unmeasured stats/context fields are None
+        instead of misleading 0/empty placeholders.
+        """
+        if self.telemetry_dir is None or backend == "hook_guardian":
             return
+        if verdict not in {"DENY", "PRIMARY_FAIL", "HALT", "TURN_ERROR"}:
+            return
+        ctx = context if isinstance(context, dict) else {}
         now = time.time()
         ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int((now % 1) * 1_000_000):06d}Z"
         hook_event = "Stop" if tool_name == "Stop" else "PreToolUse"
         if verdict == "HALT":
             hook_event = "Supervisor"
         clean_why = " ".join((why or "").split())[:280]
+        goal_val = str(ctx.get("goal") or "").strip() or None
+        model_val = str(ctx.get("modelName") or "").strip() or None
+        cwd_val = str(ctx.get("cwd") or "").strip() or None
         record = {
             "ts": ts_iso,
             "epochMs": int(now * 1000),
@@ -249,10 +264,11 @@ class NvmeStore:
             "reason": clean_why,
             "guidance": "",
             "driftScore": None,
-            "goal": "",
-            "modelName": "",
-            "cwd": "",
-            "stats": {"readFilesCount": 0, "unverifiedCount": 0, "activeErrorStreaks": 0},
+            "goal": goal_val,
+            "modelName": model_val,
+            "cwd": cwd_val,
+            "stats": None,
+            "source": "sqlite_verdict",
         }
         try:
             lock_path = self.telemetry_dir / ".live_events.lock"
@@ -270,7 +286,16 @@ class NvmeStore:
         except OSError:
             pass
 
-    def record_verdict(self, conversation_id: str, tool_name: str, verdict: str, why: str, backend: str) -> None:
+    def record_verdict(
+        self,
+        conversation_id: str,
+        tool_name: str,
+        verdict: str,
+        why: str,
+        backend: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> None:
         """Persist a JudgeGuard LLM verdict to NVMe SQLite and optionally mirror alerts."""
         self.init_storage()
         with self._connect() as conn:
@@ -278,7 +303,7 @@ class NvmeStore:
                 "INSERT INTO verdicts (conversation_id, tool_name, verdict, why, backend, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (conversation_id, tool_name, verdict, why[:240], backend, time.time()),
             )
-        self._mirror_verdict_telemetry(conversation_id, tool_name, verdict, why, backend)
+        self._mirror_verdict_telemetry(conversation_id, tool_name, verdict, why, backend, context=context)
 
     def record_turn(self, conversation_id: str, prompt_hash: str, status: str, commit_sha: str | None) -> None:
         """Record completed/stopped turn metadata in NVMe SQLite."""

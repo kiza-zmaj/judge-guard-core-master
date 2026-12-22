@@ -1,0 +1,77 @@
+name: JudgeGuard CI
+
+on:
+  push:
+    branches:
+      - master
+      - "fix/**"
+      - "feat/**"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests-and-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      JG_GUARDIAN_HOOKS_DIR: ${{ github.workspace }}/plugins/judge-guard/hooks
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run judgeguard-hooks unit test suite
+        run: python3 -m unittest discover -s plugins/judgeguard-hooks/tests -p 'test_hooks_unit.py' -v
+
+      - name: Syntax check Python and Node.js plugin files
+        run: |
+          python3 -m py_compile \
+            plugins/judgeguard-hooks/bin/jg-hook \
+            plugins/judgeguard-hooks/lib/*.py \
+            plugins/judge-guard/hooks/hook_guardian.py
+          node --check \
+            plugins/judge-guard/scripts/model_mcp.mjs \
+            plugins/judge-guard/scripts/model_providers.mjs \
+            plugins/judge-guard/scripts/telemetry_store.mjs \
+            plugins/judge-guard/sidecars/model_config/server.mjs
+
+      - name: Validate plugin manifests (JSON & required fields)
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          for rel in (
+              "plugins/judgeguard-hooks/plugin.json",
+              "plugins/judgeguard-hooks/hooks.json",
+              "plugins/judge-guard/plugin.json",
+              "plugins/judge-guard/hooks.json",
+              "plugins/judge-guard/mcp_config.json",
+              "plugins/judge-guard/sidecars/model_config/sidecar.json",
+          ):
+              data = json.loads(Path(rel).read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"Invalid JSON manifest: {rel}"
+
+          for secret_rel in (
+              "plugins/judge-guard/auth.json",
+              "plugins/judge-guard/model_config.json",
+              "plugins/judge-guard/.env",
+          ):
+              assert not Path(secret_rel).exists(), f"Secret file must not be committed: {secret_rel}"
+          print("All JudgeGuard plugin manifests valid and free of secret files.")
+          PY
