@@ -29,7 +29,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 try:
     import fcntl
@@ -53,7 +53,8 @@ CODE_CONFIG_EXTENSIONS = {
 }
 
 VERIFY_COMMAND_RE = re.compile(
-    r"\b(pytest|unittest|py_compile|ruff|flake8|mypy|npm\s+test|npm\s+run\s+(?:test|build|lint)|node\s+--test|node\s+--check|vitest|jest|tsc|eslint|hook_guardian|judge_guard)\b",
+    r"\b(pytest|unittest|py_compile|ruff|flake8|mypy|npm\s+test|npm\s+run\s+(?:test|build|lint)"
+    r"|node\s+--test|node\s+--check|vitest|jest|tsc|eslint|hook_guardian|judge_guard)\b",
     re.IGNORECASE,
 )
 
@@ -144,6 +145,11 @@ def is_catastrophic_command(cmd: str) -> bool:
     return any(re.search(pat, cmd, flags=re.IGNORECASE) for pat in DANGEROUS_COMMAND_PATTERNS)
 
 
+def _log_warn(context: str, exc: BaseException) -> None:
+    """Write a compact diagnostic warning to stderr without corrupting hook stdout JSON."""
+    sys.stderr.write(f"[judge-guard] {context}: {type(exc).__name__}: {exc}\n")
+
+
 def _resolve_telemetry_dir(payload: Dict[str, Any]) -> Optional[Path]:
     """
     Resolve shared JudgeGuard telemetry directory (PLUGIN_DATA) without
@@ -165,8 +171,8 @@ def _resolve_telemetry_dir(payload: Dict[str, Any]) -> Optional[Path]:
             art_norm = os.path.normcase(os.path.abspath(artifact_dir))
             if os.path.commonpath([art_norm, temp_root]) == temp_root:
                 return None
-        except ValueError:
-            pass
+        except ValueError as exc:
+            _log_warn("telemetry temp path check failed", exc)
 
     app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
     if app_data:
@@ -195,8 +201,8 @@ class HookStateStore:
             try:
                 candidate_dir.mkdir(parents=True, exist_ok=True)
                 return candidate_dir / ".hook_state.json"
-            except OSError:
-                pass
+            except OSError as exc:
+                _log_warn("artifact state dir unavailable", exc)
 
         cwd = payload.get("cwd") or ""
         if cwd and os.path.isdir(cwd):
@@ -204,8 +210,8 @@ class HookStateStore:
             try:
                 fallback.parent.mkdir(parents=True, exist_ok=True)
                 return fallback
-            except OSError:
-                pass
+            except OSError as exc:
+                _log_warn("cwd state dir unavailable", exc)
 
         return Path(tempfile.gettempdir()) / "judgeguard_hook_state.json"
 
@@ -224,8 +230,8 @@ class HookStateStore:
             tmp_path = self.state_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             tmp_path.replace(self.state_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_warn("failed saving hook state", exc)
 
     def get_conv_state(self) -> Dict[str, Any]:
         all_data = self._load_all()
@@ -340,8 +346,8 @@ class HookStateStore:
                             tmp_ev = events_path.with_suffix(".tmp")
                             tmp_ev.write_text("\n".join(lines[-250:]) + "\n", encoding="utf-8")
                             tmp_ev.replace(events_path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _log_warn("failed trimming live_events.jsonl", exc)
 
             # Update lightweight sessions index under advisory lock
             index_path = self.telemetry_dir / "sessions_index.json"
@@ -383,8 +389,8 @@ class HookStateStore:
                 tmp_idx = index_path.with_suffix(".tmp")
                 tmp_idx.write_text(json.dumps(index_data, indent=2, ensure_ascii=False), encoding="utf-8")
                 tmp_idx.replace(index_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_warn("failed updating live telemetry", exc)
 
 
 def _transcript_mentions_read(transcript_path: str, norm_target: str) -> bool:
@@ -523,7 +529,11 @@ class HookGuardian:
             )
             inject_messages.append(compass)
             outcome = "COMPASS"
-            summary = f"PreInvocation: Direction Compass anchored ({user_input[:60]})" if user_input else "PreInvocation: Direction Compass anchored"
+            summary = (
+                f"PreInvocation: Direction Compass anchored ({user_input[:60]})"
+                if user_input
+                else "PreInvocation: Direction Compass anchored"
+            )
 
         state["dedupe"].append(dedupe_key)
         store.record_event(
@@ -624,7 +634,8 @@ class HookGuardian:
                     )
                     if not already_read:
                         reason = (
-                            f"[JudgeGuard Grounding] Modifying non-empty file '{raw_path}' (overwrite/append) without reading it first. "
+                            f"[JudgeGuard Grounding] Modifying non-empty file '{raw_path}' "
+                            "(overwrite/append) without reading it first. "
                             "Call read_file first so existing code or docs are not accidentally lost."
                         )
                         store.record_event(

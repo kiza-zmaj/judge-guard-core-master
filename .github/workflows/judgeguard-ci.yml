@@ -35,8 +35,18 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install Antigravity CLI (agy)
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Run judgeguard-hooks unit test suite
         run: python3 -m unittest discover -s plugins/judgeguard-hooks/tests -p 'test_hooks_unit.py' -v
+
+      - name: Strict plugin validation (agy plugin validate --strict)
+        run: |
+          bash plugins/judgeguard-hooks/tests/test_plugin_validate.sh
+          agy plugin validate plugins/judge-guard --strict --json
 
       - name: Syntax check Python and Node.js plugin files
         run: |
