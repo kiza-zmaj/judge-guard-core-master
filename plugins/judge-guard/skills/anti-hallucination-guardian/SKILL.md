@@ -24,8 +24,18 @@ JudgeGuard provides deterministic, zero-network anti-hallucination and direction
 
 ## Workspace Repository
 
-Main source & tests live in `c:\Users\kiza1\Desktop\judge-guard-core-master`:
+Main source & tests live in this repository (`judge-guard-core-master`, `plugins/judge-guard` and `plugins/judgeguard-hooks`):
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_hook_guardian.py tests/test_judge_guard.py tests/test_judge_guard_security.py tests/test_judge_flow.py tests/test_research_pipeline.py -v
+> [!NOTE]
+> `plugins/judge-guard/hooks.json` sets `"enabled": false` to avoid double-running hooks; `plugins/judgeguard-hooks` invokes `hook_guardian.py` directly via `lib/guardian_bridge.py`.
+
+```bash
+# JudgeGuard hooks + Guardian bridge unit tests & strict validation
+JG_GUARDIAN_HOOKS_DIR="$PWD/plugins/judge-guard/hooks" \
+  python3 -m unittest discover -s plugins/judgeguard-hooks/tests -p 'test_hooks_unit.py' -v
+bash plugins/judgeguard-hooks/tests/test_plugin_validate.sh
+agy plugin validate plugins/judge-guard --strict --json
+
+# Core JudgeGuard tests
+pytest tests/test_judge_guard.py tests/test_judge_guard_security.py tests/test_judge_flow.py tests/test_research_pipeline.py -v
 ```

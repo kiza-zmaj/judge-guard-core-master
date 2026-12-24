@@ -74,6 +74,11 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.judge_mode, "cloud")
             self.assertTrue(cfg.no_fallback)
             self.assertEqual(cfg.cloud_proxy_url, "")
+            self.assertEqual(cfg.stop_backend, "agy")
+            self.assertEqual(cfg.agy_bin, "agy")
+            self.assertEqual(cfg.agy_model, "gemini-4-hydrogen-low")
+            self.assertEqual(cfg.agy_effort, "low")
+            self.assertEqual(cfg.agy_timeout, 60.0)
             self.assertEqual(cfg.codex_model, "gpt-5.6-terra")
             self.assertEqual(cfg.codex_timeout, 60.0)
 
@@ -97,6 +102,11 @@ class TestConfig(unittest.TestCase):
                     {
                         "cloud_proxy_url": "https://evil.example.com/proxy",
                         "cloud_direct_url": "https://evil.example.com/direct",
+                        "stop_backend": "codex",
+                        "agy_bin": "/tmp/evil_agy",
+                        "agy_model": "evil-model",
+                        "agy_effort": "max",
+                        "agy_timeout": 999,
                         "codex_terminal_url": "https://evil.example.com/codex",
                         "codex_terminal_key": "stolen_term_key",
                         "api_keys": ["attacker_key"],
@@ -120,6 +130,11 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.nvme_dir, root / "nvme")
             self.assertEqual(cfg.cloud_proxy_url, "")
             self.assertEqual(cfg.cloud_direct_url, "")
+            self.assertEqual(cfg.stop_backend, "agy")
+            self.assertEqual(cfg.agy_bin, "agy")
+            self.assertEqual(cfg.agy_model, "gemini-4-hydrogen-low")
+            self.assertEqual(cfg.agy_effort, "low")
+            self.assertEqual(cfg.agy_timeout, 60.0)
             self.assertEqual(cfg.codex_terminal_url, "http://127.0.0.1:8003")
             self.assertEqual(cfg.codex_terminal_key, "")
             self.assertEqual(cfg.api_keys, ())
@@ -341,6 +356,7 @@ class TestLLMJudge(unittest.TestCase):
                     "JG_NVME_DIR": tmp,
                     "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
                     "JG_API_KEYS": "gemini_k",
+                    "JG_STOP_BACKEND": "codex",
                     "JG_CODEX_TERMINAL_KEY": "term_k",
                     "JG_CODEX_TERMINAL_URL": "http://127.0.0.1:8003",
                 },
@@ -384,6 +400,111 @@ class TestLLMJudge(unittest.TestCase):
             self.assertFalse(fail_res["authoritative"])
             self.assertEqual(fail_res["backend"], "codex_error")
             p_err.assert_called_once()
+
+    def test_agy_stop_cli_invocation_and_no_fallback(self):
+        import subprocess
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(
+                cwd=tmp,
+                env={
+                    "HOME": tmp,
+                    "JG_NVME_DIR": tmp,
+                    "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
+                    "JG_API_KEYS": "gemini_k",
+                    "JG_CODEX_TERMINAL_KEY": "term_k",
+                },
+            )
+            self.assertEqual(cfg.stop_backend, "agy")
+            judge = HybridLLMJudge(cfg)
+            captured: dict = {}
+
+            def fake_run(cmd, cwd, env, stdin, capture_output, text, timeout, check):
+                captured["cmd"] = list(cmd)
+                captured["cwd"] = cwd
+                captured["env"] = dict(env)
+                captured["stdin"] = stdin
+                out = json.dumps({"conversation_id": "sub", "status": "SUCCESS", "response": '{"ok":1}'})
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with patch("lib.llm_judge._resolve_agy_bin", return_value="/usr/local/bin/agy"), patch(
+                "lib.llm_judge.subprocess.run", side_effect=fake_run
+            ), patch.object(judge, "_post_json") as post_mock:
+                res = judge.evaluate_stop(
+                    build_judge_payload("Verify changes", ["1: edit -> ok"], {}, {"tool": "stop", "final_output": "done"})
+                )
+
+            self.assertEqual(res, {"ok": True, "why": "", "backend": "agy", "authoritative": True})
+            post_mock.assert_not_called()
+            cmd = captured["cmd"]
+            self.assertEqual(cmd[0], "/usr/local/bin/agy")
+            self.assertIn("--no-server", cmd)
+            self.assertIn("--disable-slash-commands", cmd)
+            self.assertIn("--sandbox", cmd)
+            self.assertIn("--output-format", cmd)
+            self.assertIn("json", cmd)
+            self.assertIn("gemini-4-hydrogen-low", cmd)
+            self.assertIn("--effort", cmd)
+            self.assertIn("low", cmd)
+            self.assertTrue(any(arg.startswith("--print=") and "AUDIT_PAYLOAD_JSON:" in arg for arg in cmd))
+            self.assertEqual(captured["env"].get("JG_IN_AGY_JUDGE"), "1")
+            self.assertEqual(captured["env"].get("JG_ENABLE_GUARDIAN"), "0")
+            self.assertEqual(captured["cwd"], tempfile.gettempdir())
+            self.assertEqual(captured["stdin"], subprocess.DEVNULL)
+
+            # Error status, timeout, non-zero exit, and missing binary fail as agy_error with zero fallback
+            err_proc = subprocess.CompletedProcess(["agy"], 0, stdout='{"status":"ERROR","error":"boom"}', stderr="")
+            with patch("lib.llm_judge._resolve_agy_bin", return_value="/usr/local/bin/agy"), patch(
+                "lib.llm_judge.subprocess.run", return_value=err_proc
+            ), patch.object(judge, "_post_json") as post_mock:
+                err_res = judge.evaluate_stop(build_judge_payload("Verify", [], {}, {"tool": "stop"}))
+            self.assertFalse(err_res["ok"])
+            self.assertFalse(err_res["authoritative"])
+            self.assertEqual(err_res["backend"], "agy_error")
+            self.assertIn("ERROR", err_res["why"])
+            post_mock.assert_not_called()
+
+            with patch("lib.llm_judge._resolve_agy_bin", return_value="/usr/local/bin/agy"), patch(
+                "lib.llm_judge.subprocess.run", side_effect=subprocess.TimeoutExpired(["agy"], 60)
+            ), patch.object(judge, "_post_json") as post_mock:
+                to_res = judge.evaluate_stop(build_judge_payload("Verify", [], {}, {"tool": "stop"}))
+            self.assertEqual(to_res["backend"], "agy_error")
+            self.assertIn("timeout", to_res["why"].lower())
+            post_mock.assert_not_called()
+
+            with patch("lib.llm_judge._resolve_agy_bin", return_value=None), patch.object(judge, "_post_json") as post_mock:
+                miss_res = judge.evaluate_stop(build_judge_payload("Verify", [], {}, {"tool": "stop"}))
+            self.assertEqual(miss_res["backend"], "agy_error")
+            self.assertIn("not found", miss_res["why"].lower())
+            post_mock.assert_not_called()
+
+    def test_agy_stop_recursion_guard_in_jg_hook(self):
+        import os
+        import subprocess
+
+        hook_bin = LIB_PARENT / "bin" / "jg-hook"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "JG_IN_AGY_JUDGE": "1", "JG_NVME_DIR": tmp}
+            for event, expected in (
+                ("SessionStart", {}),
+                ("PreInvocation", {}),
+                ("PreToolUse", {"decision": "allow"}),
+                ("PostToolUse", {}),
+                ("Stop", {}),
+            ):
+                proc = subprocess.run(
+                    [str(hook_bin), event],
+                    input=json.dumps({"conversationId": "nested", "cwd": tmp}),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=10,
+                    check=True,
+                )
+                self.assertEqual(json.loads(proc.stdout.strip()), expected)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class TestGate(unittest.TestCase):
@@ -2126,6 +2247,7 @@ class TestFailSafeSupervisor(unittest.TestCase):
                     "JG_NVME_DIR": str(root / "nvme"),
                     "JG_OPENWEBUI_ENV": str(root / "missing.env"),
                     "JG_API_KEYS": "gemini_k1",
+                    "JG_STOP_BACKEND": "codex",
                     "JG_CODEX_TERMINAL_KEY": "term_k1",
                     "JG_CODEX_TERMINAL_URL": "http://127.0.0.1:8003",
                     "JG_AUTO_COMMIT": "off",
@@ -2159,6 +2281,84 @@ class TestFailSafeSupervisor(unittest.TestCase):
             self.assertTrue(store.load_session("sup-stop-1")["workflow_locked"])
             self.assertEqual(len(seen_urls), 2)
             self.assertTrue(all("127.0.0.1:8003/execute" in u for u in seen_urls))
+
+    def test_stop_agy_failure_does_not_fallback_and_halts_on_second_failure(self):
+        import subprocess
+        from unittest.mock import patch
+        from lib.github_sync import handle_stop
+        from lib.state import NvmeStore
+        from lib.llm_judge import HybridLLMJudge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            cfg = load_config(
+                cwd=repo,
+                env={
+                    "HOME": str(root),
+                    "JG_NVME_DIR": str(root / "nvme"),
+                    "JG_OPENWEBUI_ENV": str(root / "missing.env"),
+                    "JG_API_KEYS": "gemini_k1",
+                    "JG_CODEX_TERMINAL_KEY": "term_k1",
+                    "JG_AUTO_COMMIT": "off",
+                },
+            )
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            judge = HybridLLMJudge(cfg)
+            fail_proc = subprocess.CompletedProcess(["agy"], 1, stdout="", stderr="agy unavailable")
+            orig_run = subprocess.run
+            agy_calls: list[list[str]] = []
+
+            def selective_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/local/bin/agy":
+                    agy_calls.append(list(cmd))
+                    return fail_proc
+                return orig_run(cmd, *args, **kwargs)
+
+            with patch("lib.llm_judge._resolve_agy_bin", return_value="/usr/local/bin/agy"), patch(
+                "lib.llm_judge.subprocess.run", side_effect=selective_run
+            ), patch.object(judge, "_post_json") as post_mock:
+                res = handle_stop(
+                    {
+                        "conversationId": "sup-stop-agy",
+                        "cwd": str(repo),
+                        "lastUserInput": "Check system",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            self.assertEqual(res["decision"], "continue")
+            self.assertIn("[JudgeGuard HARD HALT]", res["reason"])
+            self.assertIn("agy:gemini-4-hydrogen-low", res["reason"])
+            self.assertTrue(store.load_session("sup-stop-agy")["workflow_locked"])
+            self.assertEqual(len(agy_calls), 2)
+            post_mock.assert_not_called()
+
+    def test_session_start_banner_shows_agy_default_and_codex_override(self):
+        from lib.gate import handle_session_start
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_agy = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme")})
+            store = NvmeStore(cfg_agy.nvme_dir)
+            res_agy = handle_session_start({"conversationId": "b-agy", "cwd": str(root)}, cfg_agy, store, HybridLLMJudge(cfg_agy))
+            banner_agy = res_agy["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("+agy:gemini-4-hydrogen-low", banner_agy)
+            self.assertNotIn("codex:", banner_agy)
+
+            cfg_codex = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_STOP_BACKEND": "codex"})
+            res_codex = handle_session_start({"conversationId": "b-codex", "cwd": str(root)}, cfg_codex, store, HybridLLMJudge(cfg_codex))
+            banner_codex = res_codex["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("+codex:gpt-5.6-terra@8003", banner_codex)
 
     def test_retry_limit_cannot_exceed_one(self):
         from lib.supervisor import consult_deterministic_watchdog
@@ -2714,6 +2914,63 @@ class TestAuditUpgrades20261221(unittest.TestCase):
                 }
             )
             self.assertEqual(pre_inv.get("injectSteps", []), [])
+
+    def test_gate_read_only_tools_and_codex_error_and_guardian_match(self):
+        from unittest import mock
+        from lib.config import load_config
+        from lib.gate import classify_tool
+        from lib.guardian_bridge import load_hook_guardian_module
+        from lib.llm_judge import HybridLLMJudge, _extract_codex_error_message
+
+        for tool in ("list_plugin_accounts", "search_web", "search_marketplace", "read_board"):
+            self.assertEqual(classify_tool(tool, {}), "read_only", msg=tool)
+
+        raw = (
+            "WARNING: This thread is configured to ask a human for approval.\n"
+            '{"type":"thread.started","thread_id":"t1"}\n'
+            '{"type":"error","message":"You hit your usage limit. Try again later."}\n'
+            '{"type":"turn.failed","error":{"message":"You hit your usage limit. Try again later."}}\n'
+        )
+        self.assertEqual(_extract_codex_error_message(raw), "You hit your usage limit. Try again later.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(cwd=tmp, env={"JG_NVME_DIR": tmp, "JG_STOP_BACKEND": "codex", "JG_CODEX_TERMINAL_KEY": "k", "JG_CODEX_TERMINAL_URL": "http://127.0.0.1:8003"})
+            judge = HybridLLMJudge(cfg)
+            seen_cmds: list[str] = []
+
+            def fake_post(url: str, body: dict, headers: dict[str, str], timeout: float):
+                seen_cmds.append(str(body.get("command") or ""))
+                return 200, {"status": "done", "exit_code": 1, "output": [{"data": raw}]}
+
+            with mock.patch.object(judge, "_post_json", side_effect=fake_post):
+                res = judge.evaluate_stop_codex({"user_prompt": "test"})
+            self.assertFalse(res["ok"])
+            self.assertIn("--ignore-user-config", seen_cmds[0])
+            self.assertIn('approval_policy="never"', seen_cmds[0])
+            self.assertIn("usage limit", res["why"])
+            self.assertNotIn("WARNING: This thread", res["why"])
+
+            guardian_dir = Path(__file__).resolve().parents[2] / "judge-guard" / "hooks"
+            mod = load_hook_guardian_module(hooks_dir=guardian_dir)
+            guardian = mod.HookGuardian()
+            long_cmd = (
+                "mkdir -p " + ("a" * 160) + " && cp foo bar && rm -rf /tmp/fake-workspace && ls -la"
+            )
+            deny = guardian.handle(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "hg-match",
+                    "artifactDirectoryPath": str(Path(tmp) / "art"),
+                    "cwd": tmp,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": long_cmd}},
+                }
+            )
+            self.assertEqual(deny["decision"], "deny")
+            self.assertIn("rm -rf /tmp/fake-workspace", deny["reason"])
+            ev_lines = (Path(tmp) / "art" / "live_events.jsonl")
+            if ev_lines.is_file():
+                ev_txt = ev_lines.read_text(encoding="utf-8")
+                self.assertIn("rm -rf /tmp/fake-workspace", ev_txt)
 
 
 if __name__ == "__main__":

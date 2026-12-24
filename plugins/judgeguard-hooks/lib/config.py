@@ -13,8 +13,14 @@ from urllib.parse import urlparse
 DEFAULT_NVME_DIR = Path("/mnt/nvme/workspaces/kizamladjanijebac/judgeguard")
 DEFAULT_OPENWEBUI_ENV = Path("/home/kizamladjanijebac/OPEN-WEB-UI-NEW/.env")
 DEFAULT_CLOUD_DIRECT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_STOP_BACKEND = "agy"
+DEFAULT_AGY_BIN = "agy"
+DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_AGY_EFFORT = "low"
+DEFAULT_AGY_TIMEOUT = 60.0
 DEFAULT_CODEX_TERMINAL_URL = "http://127.0.0.1:8003"
 DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
+_ALLOWED_STOP_BACKENDS = frozenset({"agy", "codex"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ALLOWED_EXTERNAL_CLOUD_HOSTS = frozenset({"generativelanguage.googleapis.com"})
 _WORKSPACE_BLOCKED_KEYS = frozenset(
@@ -24,6 +30,11 @@ _WORKSPACE_BLOCKED_KEYS = frozenset(
         "cloud_proxy_url",
         "cloud_direct_url",
         "api_keys",
+        "stop_backend",
+        "agy_bin",
+        "agy_model",
+        "agy_effort",
+        "agy_timeout",
         "codex_terminal_url",
         "codex_model",
         "codex_terminal_key",
@@ -56,6 +67,11 @@ class JudgeConfig:
     timeout_local: float
     timeout_cloud: float
     no_fallback: bool = True
+    stop_backend: str = DEFAULT_STOP_BACKEND
+    agy_bin: str = DEFAULT_AGY_BIN
+    agy_model: str = DEFAULT_AGY_MODEL
+    agy_effort: str = DEFAULT_AGY_EFFORT
+    agy_timeout: float = DEFAULT_AGY_TIMEOUT
     codex_terminal_url: str = DEFAULT_CODEX_TERMINAL_URL
     codex_model: str = DEFAULT_CODEX_MODEL
     codex_timeout: float = 60.0
@@ -240,6 +256,11 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         "timeout_local": 10.0,
         "timeout_cloud": 12.0,
         "no_fallback": True,
+        "stop_backend": DEFAULT_STOP_BACKEND,
+        "agy_bin": DEFAULT_AGY_BIN,
+        "agy_model": DEFAULT_AGY_MODEL,
+        "agy_effort": DEFAULT_AGY_EFFORT,
+        "agy_timeout": DEFAULT_AGY_TIMEOUT,
         "codex_terminal_url": DEFAULT_CODEX_TERMINAL_URL,
         "codex_model": DEFAULT_CODEX_MODEL,
         "codex_timeout": 60.0,
@@ -273,6 +294,11 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         "JG_TIMEOUT_LOCAL": "timeout_local",
         "JG_TIMEOUT_CLOUD": "timeout_cloud",
         "JG_NO_FALLBACK": "no_fallback",
+        "JG_STOP_BACKEND": "stop_backend",
+        "JG_AGY_BIN": "agy_bin",
+        "JG_AGY_MODEL": "agy_model",
+        "JG_AGY_EFFORT": "agy_effort",
+        "JG_AGY_TIMEOUT": "agy_timeout",
         "JG_CODEX_TERMINAL_URL": "codex_terminal_url",
         "JG_CODEX_MODEL": "codex_model",
         "JG_CODEX_TIMEOUT": "codex_timeout",
@@ -296,6 +322,9 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         codex_keys = parse_env_keys(owui_env_path, ("FKSAVA45_OPEN_TERMINAL_API_KEY", "OPEN_TERMINAL_API_KEY"))
         codex_key = codex_keys[0] if codex_keys else ""
 
+    raw_stop_backend = str(merged.get("stop_backend") or DEFAULT_STOP_BACKEND).strip().lower()
+    stop_backend = raw_stop_backend if raw_stop_backend in _ALLOWED_STOP_BACKENDS else DEFAULT_STOP_BACKEND
+
     return JudgeConfig(
         nvme_dir=Path(str(merged["nvme_dir"])).expanduser(),
         ollama_url=_sanitize_url(merged["ollama_url"], loopback_only=True),
@@ -315,6 +344,11 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         timeout_local=_as_float(merged["timeout_local"], 10.0, minimum=1.0),
         timeout_cloud=_as_float(merged["timeout_cloud"], 12.0, minimum=1.0),
         no_fallback=_as_bool(merged["no_fallback"], True),
+        stop_backend=stop_backend,
+        agy_bin=str(merged.get("agy_bin") or DEFAULT_AGY_BIN).strip() or DEFAULT_AGY_BIN,
+        agy_model=str(merged.get("agy_model") or DEFAULT_AGY_MODEL).strip() or DEFAULT_AGY_MODEL,
+        agy_effort=str(merged.get("agy_effort") or "").strip(),
+        agy_timeout=_as_float(merged.get("agy_timeout"), DEFAULT_AGY_TIMEOUT, minimum=5.0),
         codex_terminal_url=_sanitize_url(merged["codex_terminal_url"], loopback_only=True),
         codex_model=str(merged["codex_model"]).strip() or DEFAULT_CODEX_MODEL,
         codex_timeout=_as_float(merged["codex_timeout"], 60.0, minimum=5.0),

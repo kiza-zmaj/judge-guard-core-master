@@ -33,8 +33,15 @@ def _read_stdin_json() -> dict[str, Any]:
         return {}
 
 
+def _is_recursive_judge_call() -> bool:
+    """Short-circuit nested hook invocations spawned by the AGY CLI Stop judge."""
+    return os.environ.get("JG_IN_AGY_JUDGE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def dispatch(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch a single Antigravity hook event to its handler."""
+    if _is_recursive_judge_call():
+        return {"decision": "allow"} if event == "PreToolUse" else {}
     workspace_cwd = resolve_workspace_cwd(payload)
     cfg = load_config(cwd=workspace_cwd)
     store = NvmeStore(cfg.nvme_dir, telemetry_dir=resolve_telemetry_dir(cfg))

@@ -208,7 +208,7 @@ class TestLiveIntegration(unittest.TestCase):
         turns_cnt = conn.execute("SELECT COUNT(*) FROM turns WHERE conversation_id=?", (conv_id,)).fetchone()[0]
         conn.close()
         self.assertTrue(any(b == "cloud" for _, _, b in rows))
-        self.assertTrue(any(t == "Stop" and b == "codex" for t, _, b in rows))
+        self.assertTrue(any(t == "Stop" and b == "agy" for t, _, b in rows))
         self.assertGreaterEqual(turns_cnt, 1)
 
     def test_live_deterministic_watchdog_retry_halt_and_unlock(self) -> None:

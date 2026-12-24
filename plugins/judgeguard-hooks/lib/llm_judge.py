@@ -109,6 +109,30 @@ def _extract_codex_agent_message(raw_output: str) -> str:
     return last_msg
 
 
+def _extract_codex_error_message(raw_output: str) -> str:
+    """Extract the real failure message from codex exec --json JSONL, ignoring leading WARNING banners."""
+    last_err = ""
+    for raw_line in (raw_output or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev_type = obj.get("type")
+        if ev_type == "turn.failed":
+            err = obj.get("error")
+            msg = err.get("message") if isinstance(err, dict) else err
+            if msg:
+                last_err = str(msg).strip()
+        elif ev_type == "error" and obj.get("message"):
+            last_err = str(obj["message"]).strip()
+    return " ".join(last_err.split())[:160]
+
+
 def _resolve_agy_bin(configured: str) -> str | None:
     """Resolve AGY CLI executable from trusted config, PATH, or standard install paths."""
     raw = (configured or "").strip() or "agy"
@@ -404,7 +428,8 @@ class HybridLLMJudge:
             f"{json.dumps(context_payload, ensure_ascii=False, separators=(',', ':'))}"
         )
         cmd = (
-            "codex exec --ephemeral --skip-git-repo-check --sandbox read-only "
+            "codex exec --ephemeral --skip-git-repo-check --ignore-user-config "
+            "--config 'approval_policy=\"never\"' --sandbox read-only "
             f"--color never --json -m {shlex.quote(self.config.codex_model)} {shlex.quote(full_prompt)}"
         )
         headers = {"Authorization": f"Bearer {self.config.codex_terminal_key}"}
@@ -479,7 +504,7 @@ class HybridLLMJudge:
         chunks = state_resp.get("output") or []
         raw_out = "".join(str(item.get("data", "")) for item in chunks if isinstance(item, dict))
         if exit_code not in (0, None):
-            snippet = " ".join(raw_out.split())[:120]
+            snippet = _extract_codex_error_message(raw_out) or " ".join(raw_out.split())[:120]
             return {
                 "ok": False,
                 "why": f"Codex exit {exit_code}: {snippet or 'no output'}",

@@ -140,9 +140,20 @@ def _normalize_cmd_key(cmd: str) -> str:
     return compact[:80] if compact else "empty"
 
 
+def match_catastrophic_command(cmd: str) -> Optional[str]:
+    """Return the matched destructive shell segment (with brief path context), or None."""
+    for pat in DANGEROUS_COMMAND_PATTERNS:
+        m = re.search(pat, cmd, flags=re.IGNORECASE)
+        if m:
+            tail = cmd[m.start():m.end() + 80]
+            segment = re.split(r"\s*(?:&&|\|\||;|\n)", tail, maxsplit=1)[0].strip()
+            return segment[:120] if segment else m.group(0)
+    return None
+
+
 def is_catastrophic_command(cmd: str) -> bool:
     """Check for destructive shell patterns that should always be stopped."""
-    return any(re.search(pat, cmd, flags=re.IGNORECASE) for pat in DANGEROUS_COMMAND_PATTERNS)
+    return match_catastrophic_command(cmd) is not None
 
 
 def _log_warn(context: str, exc: BaseException) -> None:
@@ -653,15 +664,17 @@ class HookGuardian:
 
         elif tool_name == "run_command":
             cmd = str(args.get("CommandLine") or args.get("command") or "")
-            if is_catastrophic_command(cmd):
+            matched = match_catastrophic_command(cmd)
+            if matched:
                 reason = (
-                    "[JudgeGuard Guardrail] Destructive shell pattern blocked. "
+                    f"[JudgeGuard Guardrail] Destructive shell pattern blocked (matched: {matched}). "
                     "Use a targeted, safe command inside the workspace."
                 )
+                target = cmd[:140] if matched[:30] in cmd[:140] else f"{cmd[:80]} ... {matched[:55]}"
                 store.record_event(
                     payload, state, hook_event="PreToolUse", outcome="DENY",
-                    summary=f"Blocked destructive command: {cmd[:60]}",
-                    tool_name=tool_name, target=cmd[:140], reason=reason,
+                    summary=f"Blocked destructive command ({matched[:45]})",
+                    tool_name=tool_name, target=target, reason=reason,
                 )
                 return {"decision": "deny", "reason": reason}
             store.record_event(

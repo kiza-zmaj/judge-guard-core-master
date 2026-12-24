@@ -34,6 +34,10 @@ READ_ONLY_TOOLS = {
     "find_files",
     "list_resources",
     "read_resource",
+    "list_plugin_accounts",
+    "search_web",
+    "search_marketplace",
+    "read_board",
 }
 TRIVIAL_WORDS = {
     "da",
@@ -509,8 +513,13 @@ def handle_session_start(
     except ImportError:
         pass
 
+    stop_tag = (
+        f"codex:{cfg.codex_model}@8003"
+        if (cfg.stop_backend or "agy").strip().lower() == "codex"
+        else f"agy:{cfg.agy_model}"
+    )
     msg = (
-        f"<JUDGEGUARD_NVME>NVMe={cfg.nvme_dir} | Judge={cfg.cloud_model}(direct,no_fallback)+codex:{cfg.codex_model}@8003 "
+        f"<JUDGEGUARD_NVME>NVMe={cfg.nvme_dir} | Judge={cfg.cloud_model}(direct,no_fallback)+{stop_tag} "
         f"(synced={replayed}) | Watchdog=deterministic(1-retry->HALT) | "
         f"Policy: Nema zabrana (full sudo), priority=REALNOST i SMISAO. Clarify ambiguous tasks first.</JUDGEGUARD_NVME>"
     )
