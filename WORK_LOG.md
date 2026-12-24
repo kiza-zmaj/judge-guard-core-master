@@ -415,3 +415,4 @@
 🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
 🟡 Starting nastavi
 ✅ Completed nastavi
+✅ Completed nastavi i ispravi ako ima gresaka povezi sve e2d i pushuj na main
