@@ -415,3 +415,11 @@
 🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
 🟡 Starting nastavi
 ✅ Completed nastavi
+🟡 Starting # ACT-DT-001: Technical Scheduling & Local Trust Marketing Alignment Plan **Entity:** AUTO
+🛑 Tool Error (call_mcp_tool): This request was rejected because the deprecated HTTP+SSE transport at https://mcp.atlassian.com/v1/sse is being phased 
+🛑 Tool Error (call_mcp_tool): This request was rejected because the deprecated HTTP+SSE transport at https://mcp.atlassian.com/v1/sse is being phased 
+🛑 Tool Error (call_mcp_tool): This request was rejected because the deprecated HTTP+SSE transport at https://mcp.atlassian.com/v1/sse is being phased 
+🛑 Tool Error (read_file): file does not exist
+🛑 Stopped (ERROR): generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. P
+🟡 Starting nastavi
+✅ Completed nastavi
