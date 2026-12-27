@@ -140,6 +140,27 @@ def _normalize_cmd_key(cmd: str) -> str:
     return compact[:80] if compact else "empty"
 
 
+_TRIVIAL_GOAL_WORDS = frozenset({
+    "da", "ne", "ok", "oki", "yes", "no", "nastavi", "continue",
+    "resolved", "resolve", "resume", "unlock", "reseno", "rešeno",
+    "otkljucaj", "otključaj", "odobravam", "prihvatam", "slazem se",
+    "slažem se", "approved", "proceed", "go", "go ahead", "vazi",
+    "važi", "dobro", "moze", "može", "kreni", "pozdrav", "cao",
+    "ćao", "hi", "hello",
+})
+
+
+def _is_trivial_goal_input(text: str) -> bool:
+    """Return True for empty, single-word slash shortcuts, or short continuation/unlock replies."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    if raw.startswith("/") and len(raw.split()) == 1:
+        return True
+    cleaned = " ".join(re.sub(r"[^\w\s]", "", raw.lower()).split())
+    return len(raw) <= 28 and cleaned in _TRIVIAL_GOAL_WORDS
+
+
 def match_catastrophic_command(cmd: str) -> Optional[str]:
     """Return the matched destructive shell segment (with brief path context), or None."""
     for pat in DANGEROUS_COMMAND_PATTERNS:
@@ -296,7 +317,8 @@ class HookStateStore:
         epoch_ms = int(time.time() * 1000)
 
         if goal:
-            state["last_goal"] = goal
+            if not state.get("last_goal") or not _is_trivial_goal_input(goal):
+                state["last_goal"] = goal
         elif payload.get("lastUserInput") and not state.get("last_goal"):
             raw_goal = str(payload.get("lastUserInput") or "").strip().replace("\n", " ")
             state["last_goal"] = raw_goal[:157] + "..." if len(raw_goal) > 160 else raw_goal
@@ -530,10 +552,16 @@ class HookGuardian:
             user_input = str(payload.get("lastUserInput") or "").strip().replace("\n", " ")
             if len(user_input) > 160:
                 user_input = user_input[:157] + "..."
-            goal_text = user_input
+            existing_goal = str(state.get("last_goal") or "").strip()
+            if existing_goal and _is_trivial_goal_input(user_input):
+                goal_text = ""
+                compass_goal = existing_goal
+            else:
+                goal_text = user_input
+                compass_goal = user_input
             compass = "[JudgeGuard Direction Compass] "
-            if user_input:
-                compass += f"Current goal: \"{user_input}\". "
+            if compass_goal:
+                compass += f"Current goal: \"{compass_goal}\". "
             compass += (
                 "Verify paths before editing, base claims strictly on observed tool outputs, "
                 "and run checks after edits."
@@ -541,8 +569,8 @@ class HookGuardian:
             inject_messages.append(compass)
             outcome = "COMPASS"
             summary = (
-                f"PreInvocation: Direction Compass anchored ({user_input[:60]})"
-                if user_input
+                f"PreInvocation: Direction Compass anchored ({compass_goal[:60]})"
+                if compass_goal
                 else "PreInvocation: Direction Compass anchored"
             )
 
