@@ -2972,6 +2972,134 @@ class TestAuditUpgrades20261221(unittest.TestCase):
                 ev_txt = ev_lines.read_text(encoding="utf-8")
                 self.assertIn("rm -rf /tmp/fake-workspace", ev_txt)
 
+    def test_hook_guardian_preserves_last_goal_on_trivial_continuations(self):
+        import os
+        from unittest import mock
+        from lib.guardian_bridge import load_hook_guardian_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tel_dir = root / "telemetry"
+            art_dir = root / "art"
+            guardian_dir = Path(__file__).resolve().parents[2] / "judge-guard" / "hooks"
+            mod = load_hook_guardian_module(hooks_dir=guardian_dir)
+            guardian = mod.HookGuardian()
+
+            with mock.patch.dict(os.environ, {"JUDGEGUARD_TELEMETRY_DIR": str(tel_dir)}):
+                res0 = guardian.handle(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "hg-goal",
+                        "artifactDirectoryPath": str(art_dir),
+                        "cwd": str(root),
+                        "invocationNum": 0,
+                        "initialNumSteps": 0,
+                        "lastUserInput": "Fix auth bug in login.py",
+                    }
+                )
+                self.assertIn("Fix auth bug in login.py", res0["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+                for idx, reply in enumerate(("nastavi", "Nastavi", "resolved", "resume", "/compact", "ok!", "rešeno"), start=1):
+                    res = guardian.handle(
+                        {
+                            "hookEventName": "PreInvocation",
+                            "conversationId": "hg-goal",
+                            "artifactDirectoryPath": str(art_dir),
+                            "cwd": str(root),
+                            "invocationNum": 0,
+                            "initialNumSteps": idx * 5,
+                            "lastUserInput": reply,
+                        }
+                    )
+                    compass = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("Fix auth bug in login.py", compass, msg=reply)
+                    self.assertNotIn(f'Current goal: "{reply}"', compass, msg=reply)
+
+                idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(idx_data["hg-goal"]["goal"], "Fix auth bug in login.py")
+
+                # Direct record_event call with a trivial goal also preserves existing last_goal
+                store = mod.HookStateStore({"conversationId": "hg-goal", "artifactDirectoryPath": str(art_dir), "cwd": str(root)})
+                st = store.get_conv_state()
+                store.record_event(
+                    {"conversationId": "hg-goal", "artifactDirectoryPath": str(art_dir), "cwd": str(root)},
+                    st,
+                    hook_event="PreInvocation",
+                    outcome="COMPASS",
+                    summary="direct trivial test",
+                    goal="nastavi",
+                )
+                self.assertEqual(store.get_conv_state()["last_goal"], "Fix auth bug in login.py")
+
+                # Substantive prompt starting with "resume " updates last_goal
+                new_goal = "resume gurni bezbedno na feat/therapist-levels-scoring"
+                res_new = guardian.handle(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "hg-goal",
+                        "artifactDirectoryPath": str(art_dir),
+                        "cwd": str(root),
+                        "invocationNum": 0,
+                        "initialNumSteps": 50,
+                        "lastUserInput": new_goal,
+                    }
+                )
+                self.assertIn(new_goal, res_new["injectSteps"][0]["systemMessage"]["systemMessage"])
+                idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(idx_data["hg-goal"]["goal"], new_goal)
+
+                # Multi-word slash command updates last_goal
+                slash_goal = "/goal implement new check"
+                res_slash = guardian.handle(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "hg-goal",
+                        "artifactDirectoryPath": str(art_dir),
+                        "cwd": str(root),
+                        "invocationNum": 0,
+                        "initialNumSteps": 60,
+                        "lastUserInput": slash_goal,
+                    }
+                )
+                self.assertIn(slash_goal, res_slash["injectSteps"][0]["systemMessage"]["systemMessage"])
+                idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(idx_data["hg-goal"]["goal"], slash_goal)
+
+                events = [json.loads(line) for line in (tel_dir / "live_events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+                hg_events = [e for e in events if e["conversationId"] == "hg-goal"]
+                self.assertEqual(hg_events[0]["goal"], "Fix auth bug in login.py")
+                self.assertTrue(all(e["goal"] == "Fix auth bug in login.py" for e in hg_events[1:9]))
+                self.assertEqual(hg_events[-2]["goal"], new_goal)
+                self.assertEqual(hg_events[-1]["goal"], slash_goal)
+
+                # Brand-new session starting with "nastavi" keeps it temporarily until substantive task arrives
+                guardian.handle(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "hg-fresh",
+                        "artifactDirectoryPath": str(art_dir),
+                        "cwd": str(root),
+                        "invocationNum": 0,
+                        "initialNumSteps": 0,
+                        "lastUserInput": "nastavi",
+                    }
+                )
+                idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(idx_data["hg-fresh"]["goal"], "nastavi")
+                guardian.handle(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "hg-fresh",
+                        "artifactDirectoryPath": str(art_dir),
+                        "cwd": str(root),
+                        "invocationNum": 0,
+                        "initialNumSteps": 5,
+                        "lastUserInput": "Build REST API endpoint",
+                    }
+                )
+                idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(idx_data["hg-fresh"]["goal"], "Build REST API endpoint")
+
 
 if __name__ == "__main__":
     unittest.main()
