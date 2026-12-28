@@ -12,7 +12,7 @@ from typing import Any, Literal
 from lib.config import JudgeConfig
 from lib.guardian_bridge import merge_inject_steps, validate as validate_guardian
 from lib.llm_judge import HybridLLMJudge, bound_prompt_text, build_judge_payload
-from lib.state import NvmeStore, prompt_hash as _prompt_hash, resolve_cwd, resolve_workspace_cwd
+from lib.state import NvmeStore, prompt_hash as _prompt_hash, redact_secrets, resolve_cwd, resolve_workspace_cwd
 from lib.supervisor import (
     check_workflow_lock,
     clear_lock_fields,
@@ -392,16 +392,190 @@ def extract_grounding(cwd: Path | None, tool_name: str, args: dict[str, Any]) ->
     return grounding
 
 
-def tail_transcript(transcript_path: str | None, max_chars: int = 4000) -> str:
-    """Read tail snippets from Antigravity conversation transcript JSONL, preferring full logs."""
+def _resolve_transcript_path(transcript_path: str | None) -> Path | None:
     if not transcript_path:
-        return ""
+        return None
     path = Path(transcript_path).expanduser()
     if path.name == "transcript.jsonl":
         full_candidate = path.parent / "transcript_full.jsonl"
         if full_candidate.is_file():
             path = full_candidate
-    if not path.is_file():
+    return path if path.is_file() else None
+
+
+def _strip_generic_meta_header(text: str) -> str:
+    """Strip Antigravity Created At / Completed At / Duration metadata header lines from tool output."""
+    lines = (text or "").splitlines()
+    idx = 0
+    while idx < len(lines) and (
+        lines[idx].startswith("Created At:")
+        or lines[idx].startswith("Completed At:")
+        or lines[idx].startswith("Duration:")
+    ):
+        idx += 1
+    return "\n".join(lines[idx:]).strip()
+
+
+def format_evidence_target(tool_name: str, args: dict[str, Any], max_cmd_chars: int = 1200) -> str:
+    """Format full un-truncated command/target evidence (secret-redacted) for Stop auditors."""
+    if tool_name == "run_command":
+        cmd = " ".join(str(args.get("CommandLine") or args.get("command") or "").split())
+        return bound_prompt_text(redact_secrets(cmd), max_chars=max_cmd_chars)
+    for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "DirectoryPath", "Query"):
+        if args.get(key):
+            base = f"{key}={redact_secrets(str(args[key])[:260])}"
+            hunk_src = args.get("Target") or args.get("TargetContent") or args.get("Replacement") or args.get("Content")
+            if not hunk_src and isinstance(args.get("Edits"), list) and args["Edits"]:
+                first_edit = args["Edits"][0]
+                if isinstance(first_edit, dict):
+                    hunk_src = first_edit.get("Target") or first_edit.get("Replacement")
+            if isinstance(hunk_src, str) and hunk_src.strip():
+                snippet = bound_prompt_text(redact_secrets(hunk_src), max_chars=120)
+                return f"{base} [{snippet}]"
+            start = args.get("StartLine") or args.get("start_line")
+            end = args.get("EndLine") or args.get("end_line")
+            byte_offset = args.get("ByteOffset") if args.get("ByteOffset") is not None else args.get("byte_offset")
+            if start is not None or end is not None or byte_offset is not None:
+                parts: list[str] = []
+                if start is not None or end is not None:
+                    parts.append(f"L{'' if start is None else start}-{'' if end is None else end}")
+                if byte_offset is not None:
+                    parts.append(f"@{byte_offset}")
+                return f"{base} [{' '.join(parts)}]"
+            return base
+    return bound_prompt_text(
+        redact_secrets(json.dumps(args, ensure_ascii=False, separators=(",", ":"))),
+        max_chars=min(600, max_cmd_chars),
+    )
+
+
+def extract_transcript_evidence(
+    transcript_path: str | None,
+    *,
+    max_steps: int = 40,
+    max_output_chars: int = 600,
+    max_qa: int = 6,
+    max_total_chars: int = 12000,
+    max_final_chars: int = 6000,
+) -> dict[str, Any]:
+    """Extract current-turn full tool calls, exit codes, output excerpts, ask_question Q&A, and final output."""
+    path = _resolve_transcript_path(transcript_path)
+    if path is None:
+        return {"steps": [], "qa_pairs": [], "final_output": ""}
+
+    read_window = 512 * 1024
+    seeked = False
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > read_window:
+                fh.seek(-read_window, os.SEEK_END)
+                seeked = True
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return {"steps": [], "qa_pairs": [], "final_output": ""}
+
+    raw_lines = raw.splitlines()
+    if seeked and len(raw_lines) > 1:
+        raw_lines = raw_lines[1:]
+
+    records: list[dict[str, Any]] = []
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+
+    last_user_idx = -1
+    for i, rec in enumerate(records):
+        if rec.get("type") == "USER_INPUT":
+            last_user_idx = i
+
+    pending_calls: list[dict[str, Any]] = []
+    steps: list[str] = []
+    qa_pairs: list[dict[str, Any]] = []
+    latest_planner = ""
+    fallback_snippets: list[str] = []
+
+    for i, rec in enumerate(records):
+        in_current_turn = last_user_idx < 0 or i > last_user_idx
+        rec_type = rec.get("type")
+        if rec_type == "PLANNER_RESPONSE":
+            pending_calls = [tc for tc in (rec.get("tool_calls") or []) if isinstance(tc, dict)]
+            if in_current_turn:
+                content = rec.get("content")
+                if isinstance(content, str) and content.strip():
+                    latest_planner = content.strip()
+                    fallback_snippets.append(latest_planner)
+        elif rec_type == "GENERIC":
+            raw_content = _strip_generic_meta_header(str(rec.get("content") or ""))
+            call = pending_calls.pop(0) if pending_calls else None
+            if call is None:
+                if in_current_turn and raw_content:
+                    fallback_snippets.append(raw_content)
+                continue
+            name = str(call.get("name") or "").strip()
+            if name.lower() in UI_META_TOOLS:
+                continue
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            if name.lower() in CLARIFY_TOOLS:
+                qs: list[str] = []
+                for q in args.get("questions") or []:
+                    if isinstance(q, dict) and q.get("question"):
+                        qs.append(bound_prompt_text(redact_secrets(str(q["question"])), max_chars=240))
+                qa_pairs.append(
+                    {
+                        "questions": qs,
+                        "answer": bound_prompt_text(redact_secrets(raw_content), max_chars=600),
+                    }
+                )
+                continue
+            if not in_current_turn:
+                continue
+            target = format_evidence_target(name, args, max_cmd_chars=1200)
+            exit_code = rec.get("exit_code")
+            step_num = rec.get("step_index")
+            prefix = f"{step_num}: " if step_num is not None else ""
+            status_part = f"exit={exit_code}" if exit_code is not None else str(rec.get("status") or "ok").lower()
+            out_excerpt = bound_prompt_text(redact_secrets(raw_content), max_chars=max_output_chars)
+            entry = f"{prefix}{name}({target}) -> {status_part}"
+            if out_excerpt:
+                entry += f" | out={out_excerpt}"
+            steps.append(entry)
+        elif in_current_turn:
+            content = rec.get("content") or rec.get("text")
+            if isinstance(content, str) and content.strip():
+                fallback_snippets.append(content.strip())
+
+    steps = steps[-max(1, max_steps) :]
+    total_step_chars = sum(len(s) for s in steps)
+    while len(steps) > 1 and total_step_chars > max_total_chars:
+        dropped = steps.pop(0)
+        total_step_chars -= len(dropped)
+    qa_pairs = qa_pairs[-max(1, max_qa) :]
+
+    if latest_planner:
+        final_output = latest_planner
+    elif fallback_snippets:
+        final_output = "\n".join(fallback_snippets)
+    else:
+        final_output = ""
+    if len(final_output) > max_final_chars:
+        half = max(200, (max_final_chars - 32) // 2)
+        final_output = f"{final_output[:half]}\n...[middle trimmed]...\n{final_output[-half:]}"
+
+    return {"steps": steps, "qa_pairs": qa_pairs, "final_output": final_output}
+
+
+def tail_transcript(transcript_path: str | None, max_chars: int = 4000) -> str:
+    """Read tail snippets from Antigravity conversation transcript JSONL, preferring full logs."""
+    path = _resolve_transcript_path(transcript_path)
+    if path is None:
         return ""
     read_window = max(max_chars * 16, 65536)
     seeked = False

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 from lib.config import JudgeConfig
-from lib.gate import CLARIFY_TOOLS, _prompt_hash, _summarize_action, _sync_turn_state, classify_tool
+from lib.gate import CLARIFY_TOOLS, _prompt_hash, _summarize_action, _sync_turn_state, classify_tool, format_evidence_target
 from lib.guardian_bridge import validate as validate_guardian
 from lib.state import NvmeStore, resolve_workspace_cwd
 from lib.supervisor import clear_lock_fields
@@ -87,6 +88,24 @@ def _is_worklog_enabled(cwd: Path, cfg: JudgeConfig) -> bool:
     return (cwd / "WORK_LOG.md").is_file() or (cwd / ".judgeguard.json").is_file() or cfg.auto_commit == "all"
 
 
+def _extract_tool_result(payload: dict[str, Any], err: Any) -> str:
+    if err:
+        return str(err).strip()
+    for key in ("output", "result", "toolResult", "response"):
+        val = payload.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, str):
+            return val.strip()
+        if isinstance(val, (dict, list)):
+            try:
+                return json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+            except TypeError:
+                return str(val).strip()
+        return str(val).strip()
+    return ""
+
+
 def handle_post_tool_use(payload: dict[str, Any], cfg: JudgeConfig, store: NvmeStore) -> dict[str, Any]:
     """Buffer PostToolUse telemetry onto NVMe and update workspace WORK_LOG.md with zero LLM/network calls."""
     conv_id = str(payload.get("conversationId") or "default")
@@ -124,6 +143,8 @@ def handle_post_tool_use(payload: dict[str, Any], cfg: JudgeConfig, store: NvmeS
                 "idx": step_idx,
                 "tool": tool_name,
                 "target": _summarize_action(tool_name, args),
+                "full_target": format_evidence_target(tool_name, args, max_cmd_chars=1200),
+                "result": _extract_tool_result(payload, err),
                 "status": status,
             },
         )

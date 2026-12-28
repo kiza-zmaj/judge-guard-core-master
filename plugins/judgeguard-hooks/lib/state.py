@@ -41,6 +41,33 @@ def prompt_hash(prompt: str | None) -> str:
     return hashlib.sha256((prompt or "").strip().encode("utf-8")).hexdigest()[:16]
 
 
+_SECRET_REDACTION_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}|gh[pousr]_[0-9A-Za-z]{20,}|xox[baprs]-[0-9A-Za-z\-]{10,}|Bearer\s+[0-9A-Za-z_\-\.=]{16,})",
+)
+
+
+def redact_secrets(text: str | None) -> str:
+    """Mask common API keys and bearer tokens before persisting traces or invoking judges."""
+    if not text:
+        return ""
+    return _SECRET_REDACTION_RE.sub("[REDACTED]", text)
+
+
+def _bound_middle(text: str, max_chars: int) -> str:
+    compact = " ".join((text or "").split())
+    if max_chars <= 0:
+        return ""
+    if len(compact) <= max_chars:
+        return compact
+    if max_chars < 20:
+        return compact[:max_chars]
+    sep = " ... "
+    avail = max_chars - len(sep)
+    head_len = max(1, (avail * 3) // 5)
+    tail_len = max(1, avail - head_len)
+    return f"{compact[:head_len].rstrip()}{sep}{compact[-tail_len:].lstrip()}"
+
+
 class NvmeStore:
     """Thread/process-safe NVMe state, SQLite WAL, workflow trace, and sync queue store."""
 
@@ -181,9 +208,15 @@ class NvmeStore:
             "ts": round(now, 3),
             "idx": int(entry.get("idx", 0) or 0),
             "tool": str(entry.get("tool", "unknown")),
-            "target": str(entry.get("target", ""))[:160],
+            "target": redact_secrets(str(entry.get("target", "")))[:160],
             "status": str(entry.get("status", "ok")),
         }
+        full_target = entry.get("full_target")
+        if isinstance(full_target, str) and full_target.strip():
+            record["full_target"] = _bound_middle(redact_secrets(full_target), 1200)
+        result_text = entry.get("result")
+        if isinstance(result_text, str) and result_text.strip():
+            record["result"] = _bound_middle(redact_secrets(result_text), 500)
         with self._file_lock(lock_path):
             self.sessions_dir.mkdir(parents=True, exist_ok=True)
             with open(events_path, "a", encoding="utf-8") as fh:
@@ -195,8 +228,15 @@ class NvmeStore:
                 (conversation_id, record["idx"], record["tool"], record["target"], record["status"], now),
             )
 
-    def recent_workflow_trace(self, conversation_id: str, limit: int = 8) -> list[str]:
-        """Return compact formatted summary lines of recent workflow steps."""
+    def recent_workflow_trace(
+        self,
+        conversation_id: str,
+        limit: int = 8,
+        *,
+        include_details: bool = False,
+        max_total_chars: int = 10000,
+    ) -> list[str]:
+        """Return compact formatted summary lines of recent workflow steps (optionally with full targets & outputs)."""
         safe_id = _safe_conv_id(conversation_id)
         events_path = self.sessions_dir / f"{safe_id}.events.jsonl"
         lock_path = self.sessions_dir / f"{safe_id}.events.lock"
@@ -217,9 +257,18 @@ class NvmeStore:
                 continue
             step_num = obj.get("idx") or (start_num + offset)
             tool = obj.get("tool", "unknown")
-            target = obj.get("target", "")
+            target = obj.get("full_target") if (include_details and obj.get("full_target")) else obj.get("target", "")
             status = obj.get("status", "ok")
-            trace.append(f"{step_num}: {tool}({target}) -> {status}")
+            line_text = f"{step_num}: {tool}({target}) -> {status}"
+            if include_details and obj.get("result"):
+                line_text += f" | out={obj['result']}"
+            trace.append(line_text)
+
+        if include_details and max_total_chars > 0:
+            total = sum(len(item) for item in trace)
+            while len(trace) > 1 and total > max_total_chars:
+                dropped = trace.pop(0)
+                total -= len(dropped)
         return trace
 
     def _mirror_verdict_telemetry(

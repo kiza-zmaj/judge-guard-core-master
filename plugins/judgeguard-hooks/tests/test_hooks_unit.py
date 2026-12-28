@@ -3210,6 +3210,113 @@ class TestAuditUpgrades20261221(unittest.TestCase):
                 idx_data = json.loads((tel_dir / "sessions_index.json").read_text(encoding="utf-8"))
                 self.assertEqual(idx_data["hg-fresh"]["goal"], "Build REST API endpoint")
 
+    def test_full_evidence_trace_transcript_qa_and_secret_redaction_for_stop(self):
+        from unittest.mock import patch
+        from lib.gate import extract_transcript_evidence, format_evidence_target
+        from lib.github_sync import handle_stop
+        from lib.llm_judge import HybridLLMJudge
+        from lib.logger import handle_post_tool_use
+        from lib.state import NvmeStore, redact_secrets
+
+        secret_cmd = (
+            "git -C /tmp/jg-codex-only commit -m 'msg' && "
+            "git -C /tmp/jg-codex-only push -u origin feat/codex-only-judges && "
+            "git -C /tmp/jg-codex-only push origin HEAD:master && "
+            "git -C /repo worktree remove /tmp/jg-codex-only && "
+            "echo AIzaSy1234567890abcdefghij1234567890"
+        )
+        redacted_cmd = format_evidence_target("run_command", {"CommandLine": secret_cmd})
+        self.assertIn("git -C /tmp/jg-codex-only push -u origin feat/codex-only-judges", redacted_cmd)
+        self.assertIn("worktree remove /tmp/jg-codex-only", redacted_cmd)
+        self.assertNotIn("AIzaSy1234567890", redacted_cmd)
+        self.assertIn("[REDACTED]", redacted_cmd)
+        self.assertNotIn("ghp_1234567890abcdefghij12345", redact_secrets("token=ghp_1234567890abcdefghij12345"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            cfg = load_config(
+                cwd=repo,
+                env={
+                    "HOME": str(root),
+                    "JG_NVME_DIR": str(root / "nvme"),
+                    "JG_OPENWEBUI_ENV": str(root / "missing.env"),
+                    "JG_CODEX_TERMINAL_KEY": "term_k1",
+                    "JG_AUTO_COMMIT": "off",
+                },
+            )
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            handle_post_tool_use(
+                {
+                    "conversationId": "ev-1",
+                    "cwd": str(repo),
+                    "stepIdx": 7,
+                    "lastUserInput": "Fix and push",
+                    "output": "548c5d4 refs/heads/master",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": secret_cmd}},
+                },
+                cfg,
+                store,
+            )
+            compact = store.recent_workflow_trace("ev-1", limit=8)
+            detailed = store.recent_workflow_trace("ev-1", limit=40, include_details=True)
+            self.assertEqual(len(compact), 1)
+            self.assertLessEqual(len(compact[0]), 200)
+            self.assertIn("push -u origin feat/codex-only-judges", detailed[0])
+            self.assertIn("worktree remove /tmp/jg-codex-only", detailed[0])
+            self.assertIn("out=548c5d4 refs/heads/master", detailed[0])
+            self.assertNotIn("AIzaSy1234567890", detailed[0])
+
+            tx = root / "transcript_full.jsonl"
+            tx_lines = [
+                {"type": "USER_INPUT", "content": "Old task"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question", "args": {"questions": [{"question": "Scope?"}]}}]},
+                {"type": "GENERIC", "content": "Created At: 2026-12-28\nDuration: 5s\nA1: Codex only for both PreToolUse and Stop"},
+                {"type": "USER_INPUT", "content": "nastavi"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": secret_cmd}}]},
+                {"type": "GENERIC", "step_index": 9, "exit_code": 0, "status": "DONE", "content": "Created At: 2026-12-28\nCompleted At: 2026-12-28\nCommand exited with code 0.\n548c5d4..HEAD -> master"},
+                {"type": "PLANNER_RESPONSE", "content": "Pushed 548c5d4 and removed /tmp/jg-codex-only."},
+            ]
+            tx.write_text("\n".join(json.dumps(x) for x in tx_lines) + "\n", encoding="utf-8")
+
+            ev = extract_transcript_evidence(str(tx))
+            self.assertEqual(len(ev["qa_pairs"]), 1)
+            self.assertIn("Codex only for both PreToolUse and Stop", ev["qa_pairs"][0]["answer"])
+            self.assertEqual(len(ev["steps"]), 1)
+            self.assertIn("exit=0", ev["steps"][0])
+            self.assertIn("worktree remove /tmp/jg-codex-only", ev["steps"][0])
+            self.assertIn("548c5d4..HEAD -> master", ev["steps"][0])
+            self.assertNotIn("AIzaSy1234567890", ev["steps"][0])
+
+            judge = HybridLLMJudge(cfg)
+            seen_payload: dict = {}
+
+            def capture_stop(payload_arg: dict):
+                seen_payload.update(payload_arg)
+                return {"ok": True, "why": "", "backend": "codex", "authoritative": True}
+
+            with patch.object(judge, "evaluate_stop", side_effect=capture_stop):
+                stop_res = handle_stop(
+                    {
+                        "conversationId": "ev-1",
+                        "cwd": str(repo),
+                        "lastUserInput": "Fix and push",
+                        "transcriptPath": str(root / "transcript.jsonl"),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+            self.assertEqual(stop_res, {})
+            self.assertTrue(any("worktree remove /tmp/jg-codex-only" in s for s in seen_payload["workflow_trace"]))
+            self.assertTrue(any("exit=0" in s for s in seen_payload["action"]["transcript_evidence"]))
+            self.assertIn("Codex only for both PreToolUse and Stop", seen_payload["action"]["user_clarifications"][0]["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

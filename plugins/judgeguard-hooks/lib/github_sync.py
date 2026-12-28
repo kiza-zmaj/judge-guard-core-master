@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from lib.config import JudgeConfig, load_config
-from lib.gate import _git_branch, _prompt_hash, resolve_effective_prompt, tail_transcript
+from lib.gate import _git_branch, _prompt_hash, extract_transcript_evidence, resolve_effective_prompt, tail_transcript
 from lib.guardian_bridge import validate as validate_guardian
 from lib.llm_judge import HybridLLMJudge, bound_prompt_text, build_judge_payload
 from lib.logger import append_worklog_entry
@@ -370,8 +370,16 @@ def handle_stop(
         "modelName": str(payload.get("modelName") or "").strip(),
         "cwd": str(cwd) if cwd is not None else "",
     }
-    trace = store.recent_workflow_trace(conv_id, limit=24)
-    final_output = tail_transcript(payload.get("transcriptPath"), max_chars=4000)
+    trace = store.recent_workflow_trace(conv_id, limit=40, include_details=True, max_total_chars=10000)
+    tx_evidence = extract_transcript_evidence(
+        payload.get("transcriptPath"),
+        max_steps=40,
+        max_output_chars=600,
+        max_qa=6,
+        max_total_chars=12000,
+        max_final_chars=6000,
+    )
+    final_output = tx_evidence["final_output"] or tail_transcript(payload.get("transcriptPath"), max_chars=6000)
     if cwd is None:
         stop_grounding: dict[str, Any] = {"cwd": "", "workspace_active": False}
     else:
@@ -380,6 +388,11 @@ def handle_stop(
             head_res = _run_git(cwd, "log", "-1", "--oneline", timeout=2.0)
             if head_res.returncode == 0 and head_res.stdout.strip():
                 stop_grounding["git_head"] = head_res.stdout.strip()[:120]
+    stop_action: dict[str, Any] = {"tool": "stop", "final_output": final_output}
+    if tx_evidence["steps"]:
+        stop_action["transcript_evidence"] = tx_evidence["steps"]
+    if tx_evidence["qa_pairs"]:
+        stop_action["user_clarifications"] = tx_evidence["qa_pairs"]
     verdict, halted = supervise_judge_call(
         judge,
         method_name="evaluate_stop",
@@ -387,7 +400,9 @@ def handle_stop(
             effective_prompt,
             trace,
             stop_grounding,
-            {"tool": "stop", "final_output": final_output},
+            stop_action,
+            max_trace=40,
+            max_prompt_chars=1200,
         ),
         store=store,
         conv_id=conv_id,
