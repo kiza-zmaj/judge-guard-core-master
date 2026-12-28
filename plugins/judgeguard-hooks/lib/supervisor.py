@@ -151,7 +151,7 @@ def supervise_judge_call(
 
     stop_label = (
         f"codex:{judge.config.codex_model}"
-        if (judge.config.stop_backend or "agy").strip().lower() == "codex"
+        if (judge.config.stop_backend or "codex").strip().lower() == "codex"
         else f"agy:{judge.config.agy_model}"
     )
     target_label = stop_label if method_name == "evaluate_stop" else judge.config.cloud_model

@@ -515,7 +515,7 @@ def handle_session_start(
 
     stop_tag = (
         f"codex:{cfg.codex_model}@8003"
-        if (cfg.stop_backend or "agy").strip().lower() == "codex"
+        if (cfg.stop_backend or "codex").strip().lower() == "codex"
         else f"agy:{cfg.agy_model}"
     )
     msg = (

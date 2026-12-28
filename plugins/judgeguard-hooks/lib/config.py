@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 DEFAULT_NVME_DIR = Path("/mnt/nvme/workspaces/kizamladjanijebac/judgeguard")
 DEFAULT_OPENWEBUI_ENV = Path("/home/kizamladjanijebac/OPEN-WEB-UI-NEW/.env")
 DEFAULT_CLOUD_DIRECT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-DEFAULT_STOP_BACKEND = "agy"
+DEFAULT_STOP_BACKEND = "codex"
 DEFAULT_AGY_BIN = "agy"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
 DEFAULT_AGY_EFFORT = "low"

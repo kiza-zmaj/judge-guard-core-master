@@ -74,7 +74,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.judge_mode, "cloud")
             self.assertTrue(cfg.no_fallback)
             self.assertEqual(cfg.cloud_proxy_url, "")
-            self.assertEqual(cfg.stop_backend, "agy")
+            self.assertEqual(cfg.stop_backend, "codex")
             self.assertEqual(cfg.agy_bin, "agy")
             self.assertEqual(cfg.agy_model, "gemini-4-hydrogen-low")
             self.assertEqual(cfg.agy_effort, "low")
@@ -102,7 +102,7 @@ class TestConfig(unittest.TestCase):
                     {
                         "cloud_proxy_url": "https://evil.example.com/proxy",
                         "cloud_direct_url": "https://evil.example.com/direct",
-                        "stop_backend": "codex",
+                        "stop_backend": "agy",
                         "agy_bin": "/tmp/evil_agy",
                         "agy_model": "evil-model",
                         "agy_effort": "max",
@@ -130,7 +130,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.nvme_dir, root / "nvme")
             self.assertEqual(cfg.cloud_proxy_url, "")
             self.assertEqual(cfg.cloud_direct_url, "")
-            self.assertEqual(cfg.stop_backend, "agy")
+            self.assertEqual(cfg.stop_backend, "codex")
             self.assertEqual(cfg.agy_bin, "agy")
             self.assertEqual(cfg.agy_model, "gemini-4-hydrogen-low")
             self.assertEqual(cfg.agy_effort, "low")
@@ -414,6 +414,7 @@ class TestLLMJudge(unittest.TestCase):
                     "JG_NVME_DIR": tmp,
                     "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
                     "JG_API_KEYS": "gemini_k",
+                    "JG_STOP_BACKEND": "agy",
                     "JG_CODEX_TERMINAL_KEY": "term_k",
                 },
             )
@@ -2302,6 +2303,7 @@ class TestFailSafeSupervisor(unittest.TestCase):
                     "JG_OPENWEBUI_ENV": str(root / "missing.env"),
                     "JG_API_KEYS": "gemini_k1",
                     "JG_CODEX_TERMINAL_KEY": "term_k1",
+                    "JG_STOP_BACKEND": "agy",
                     "JG_AUTO_COMMIT": "off",
                 },
             )
@@ -2341,24 +2343,24 @@ class TestFailSafeSupervisor(unittest.TestCase):
             self.assertEqual(len(agy_calls), 2)
             post_mock.assert_not_called()
 
-    def test_session_start_banner_shows_agy_default_and_codex_override(self):
+    def test_session_start_banner_shows_codex_default_and_agy_override(self):
         from lib.gate import handle_session_start
         from lib.llm_judge import HybridLLMJudge
         from lib.state import NvmeStore
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg_agy = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme")})
-            store = NvmeStore(cfg_agy.nvme_dir)
-            res_agy = handle_session_start({"conversationId": "b-agy", "cwd": str(root)}, cfg_agy, store, HybridLLMJudge(cfg_agy))
-            banner_agy = res_agy["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("+agy:gemini-4-hydrogen-low", banner_agy)
-            self.assertNotIn("codex:", banner_agy)
-
-            cfg_codex = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_STOP_BACKEND": "codex"})
+            cfg_codex = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme")})
+            store = NvmeStore(cfg_codex.nvme_dir)
             res_codex = handle_session_start({"conversationId": "b-codex", "cwd": str(root)}, cfg_codex, store, HybridLLMJudge(cfg_codex))
             banner_codex = res_codex["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("+codex:gpt-5.6-terra@8003", banner_codex)
+            self.assertNotIn("agy:", banner_codex)
+
+            cfg_agy = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_STOP_BACKEND": "agy"})
+            res_agy = handle_session_start({"conversationId": "b-agy", "cwd": str(root)}, cfg_agy, store, HybridLLMJudge(cfg_agy))
+            banner_agy = res_agy["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("+agy:gemini-4-hydrogen-low", banner_agy)
 
     def test_retry_limit_cannot_exceed_one(self):
         from lib.supervisor import consult_deterministic_watchdog

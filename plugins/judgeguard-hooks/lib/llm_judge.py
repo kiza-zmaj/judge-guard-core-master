@@ -619,7 +619,7 @@ class HybridLLMJudge:
         return {"ok": ok_flag, "why": why, "backend": "agy", "authoritative": True}
 
     def evaluate_stop(self, context_payload: dict[str, Any]) -> dict[str, Any]:
-        """Evaluate Stop final turn coherence via configured isolated judge (default AGY, optional Codex)."""
-        if (self.config.stop_backend or "agy").strip().lower() == "codex":
+        """Evaluate Stop final turn coherence via configured isolated judge (default Codex, optional AGY)."""
+        if (self.config.stop_backend or "codex").strip().lower() == "codex":
             return self.evaluate_stop_codex(context_payload)
         return self.evaluate_stop_agy(context_payload)
