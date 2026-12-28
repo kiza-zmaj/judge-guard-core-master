@@ -513,13 +513,18 @@ def handle_session_start(
     except ImportError:
         pass
 
+    step_tag = (
+        f"codex:{cfg.codex_model}@8003(no_fallback)"
+        if (cfg.judge_mode or "codex").strip().lower() == "codex"
+        else f"{cfg.cloud_model}(direct,no_fallback)"
+    )
     stop_tag = (
         f"codex:{cfg.codex_model}@8003"
         if (cfg.stop_backend or "codex").strip().lower() == "codex"
         else f"agy:{cfg.agy_model}"
     )
     msg = (
-        f"<JUDGEGUARD_NVME>NVMe={cfg.nvme_dir} | Judge={cfg.cloud_model}(direct,no_fallback)+{stop_tag} "
+        f"<JUDGEGUARD_NVME>NVMe={cfg.nvme_dir} | Judge={step_tag}+{stop_tag} "
         f"(synced={replayed}) | Watchdog=deterministic(1-retry->HALT) | "
         f"Policy: Nema zabrana (full sudo), priority=REALNOST i SMISAO. Clarify ambiguous tasks first.</JUDGEGUARD_NVME>"
     )

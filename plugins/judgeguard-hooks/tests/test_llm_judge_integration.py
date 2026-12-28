@@ -103,7 +103,7 @@ class TestLiveIntegration(unittest.TestCase):
             },
         )
 
-        # Creating a brand-new file with write_file passes direct Gemini (no fake target_exists=false block)
+        # Creating a brand-new file with write_file passes live Codex :8003 (no fake target_exists=false block)
         create_out = self._run_hook(
             "PreToolUse",
             {
@@ -112,6 +112,7 @@ class TestLiveIntegration(unittest.TestCase):
                 "lastUserInput": reply_prompt,
                 "toolCall": {"name": "write_file", "args": {"Path": str(self.repo / "notes.md"), "Content": "# Notes\n"}},
             },
+            timeout=135,
         )
         self.assertEqual(create_out, {"decision": "allow"})
         (self.repo / "notes.md").write_text("# Notes\n", encoding="utf-8")
@@ -127,7 +128,7 @@ class TestLiveIntegration(unittest.TestCase):
             },
         )
 
-        # Nonsensical nonexistent-dir target unrelated to task must be denied by direct Gemini check
+        # Nonsensical nonexistent-dir target unrelated to task must be denied by live Codex :8003 check
         drift_out = self._run_hook(
             "PreToolUse",
             {
@@ -136,6 +137,7 @@ class TestLiveIntegration(unittest.TestCase):
                 "lastUserInput": reply_prompt,
                 "toolCall": {"name": "write_file", "args": {"Path": "/nonexistent_xyz_dir_999/pizza_order.py"}},
             },
+            timeout=135,
         )
         self.assertEqual(drift_out["decision"], "deny")
 
@@ -208,7 +210,8 @@ class TestLiveIntegration(unittest.TestCase):
         rows = conn.execute("SELECT tool_name, verdict, backend FROM verdicts WHERE conversation_id=?", (conv_id,)).fetchall()
         turns_cnt = conn.execute("SELECT COUNT(*) FROM turns WHERE conversation_id=?", (conv_id,)).fetchone()[0]
         conn.close()
-        self.assertTrue(any(b == "cloud" for _, _, b in rows))
+        self.assertTrue(any(t != "Stop" and b == "codex" for t, _, b in rows))
+        self.assertFalse(any(b == "cloud" for _, _, b in rows))
         self.assertTrue(any(t == "Stop" and b == "codex" for t, _, b in rows))
         self.assertGreaterEqual(turns_cnt, 1)
 

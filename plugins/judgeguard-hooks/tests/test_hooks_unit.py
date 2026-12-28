@@ -71,7 +71,7 @@ class TestConfig(unittest.TestCase):
                 env={"HOME": str(home), "JG_NVME_DIR": str(root / "nvme"), "JG_OPENWEBUI_ENV": str(owui_env)},
             )
             self.assertEqual(cfg.api_keys, ("global_k1", "global_k2", "owui_429", "owui_401"))
-            self.assertEqual(cfg.judge_mode, "cloud")
+            self.assertEqual(cfg.judge_mode, "codex")
             self.assertTrue(cfg.no_fallback)
             self.assertEqual(cfg.cloud_proxy_url, "")
             self.assertEqual(cfg.stop_backend, "codex")
@@ -102,6 +102,7 @@ class TestConfig(unittest.TestCase):
                     {
                         "cloud_proxy_url": "https://evil.example.com/proxy",
                         "cloud_direct_url": "https://evil.example.com/direct",
+                        "judge_mode": "cloud",
                         "stop_backend": "agy",
                         "agy_bin": "/tmp/evil_agy",
                         "agy_model": "evil-model",
@@ -130,6 +131,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.nvme_dir, root / "nvme")
             self.assertEqual(cfg.cloud_proxy_url, "")
             self.assertEqual(cfg.cloud_direct_url, "")
+            self.assertEqual(cfg.judge_mode, "codex")
             self.assertEqual(cfg.stop_backend, "codex")
             self.assertEqual(cfg.agy_bin, "agy")
             self.assertEqual(cfg.agy_model, "gemini-4-hydrogen-low")
@@ -236,6 +238,7 @@ class TestLLMJudge(unittest.TestCase):
                         "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
                         "JG_NVME_DIR": tmp,
                         "JG_API_KEYS": "k1",
+                        "JG_JUDGE_MODE": "cloud",
                         "JG_CLOUD_DIRECT_URL": f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions",
                     },
                 )
@@ -268,6 +271,7 @@ class TestLLMJudge(unittest.TestCase):
                     "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
                     "JG_NVME_DIR": tmp,
                     "JG_API_KEYS": "bad_k;good_k",
+                    "JG_JUDGE_MODE": "cloud",
                     "JG_CLOUD_PROXY_URL": "http://127.0.0.1:8000/gemini/v1/chat/completions",
                 },
             )
@@ -294,7 +298,7 @@ class TestLLMJudge(unittest.TestCase):
         from lib.llm_judge import HybridLLMJudge, build_judge_payload
 
         with tempfile.TemporaryDirectory() as tmp:
-            base_env = {"HOME": tmp, "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"), "JG_NVME_DIR": tmp, "JG_API_KEYS": "k1"}
+            base_env = {"HOME": tmp, "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"), "JG_NVME_DIR": tmp, "JG_API_KEYS": "k1", "JG_JUDGE_MODE": "cloud"}
             cfg_deny = load_config(cwd=tmp, env={**base_env, "JG_OFFLINE_POLICY": "deny"})
             cfg_warn = load_config(cwd=tmp, env={**base_env, "JG_OFFLINE_POLICY": "warn"})
             for cfg, expected_ok in ((cfg_deny, False), (cfg_warn, True)):
@@ -309,7 +313,7 @@ class TestLLMJudge(unittest.TestCase):
         from lib.llm_judge import HybridLLMJudge, build_judge_payload
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = load_config(cwd=tmp, env={"HOME": tmp, "JG_NVME_DIR": tmp, "JG_API_KEYS": "k1"})
+            cfg = load_config(cwd=tmp, env={"HOME": tmp, "JG_NVME_DIR": tmp, "JG_API_KEYS": "k1", "JG_JUDGE_MODE": "cloud"})
             judge = HybridLLMJudge(cfg)
             captured = {}
 
@@ -400,6 +404,53 @@ class TestLLMJudge(unittest.TestCase):
             self.assertFalse(fail_res["authoritative"])
             self.assertEqual(fail_res["backend"], "codex_error")
             p_err.assert_called_once()
+
+    def test_step_codex_default_no_gemini_fallback(self):
+        from unittest.mock import patch
+        from lib.llm_judge import HybridLLMJudge, build_judge_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(
+                cwd=tmp,
+                env={
+                    "HOME": tmp,
+                    "JG_NVME_DIR": tmp,
+                    "JG_OPENWEBUI_ENV": str(Path(tmp) / "missing.env"),
+                    "JG_API_KEYS": "gemini_k",
+                    "JG_CODEX_TERMINAL_KEY": "term_k",
+                    "JG_CODEX_TERMINAL_URL": "http://127.0.0.1:8003",
+                },
+            )
+            self.assertEqual(cfg.judge_mode, "codex")
+            self.assertEqual(cfg.stop_backend, "codex")
+            judge = HybridLLMJudge(cfg)
+            seen_urls: list[str] = []
+
+            def fake_post(url: str, body: dict, headers: dict, timeout: float):
+                seen_urls.append(url)
+                self.assertIn("codex exec", body["command"])
+                self.assertIn("Reality & Workflow Coherence Auditor", body["command"])
+                self.assertIn("gpt-5.6-terra", body["command"])
+                return 200, {
+                    "id": "step-1",
+                    "status": "done",
+                    "exit_code": 0,
+                    "output": [
+                        {"type": "output", "data": '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"ok\\":1}"}}\n'}
+                    ],
+                }
+
+            with patch.object(judge, "_post_json", side_effect=fake_post), patch.object(judge, "_call_cloud") as cloud_mock:
+                res = judge.evaluate_step(build_judge_payload("Edit app", [], {"cwd": tmp}, {"tool": "write_file", "summary": "notes.md"}))
+            self.assertEqual(res, {"ok": True, "why": "", "backend": "codex", "authoritative": True})
+            self.assertTrue(seen_urls and all("127.0.0.1:8003/execute" in u for u in seen_urls))
+            cloud_mock.assert_not_called()
+
+            with patch.object(judge, "_post_json", side_effect=OSError("sandbox down")), patch.object(judge, "_call_cloud") as cloud_mock:
+                fail_res = judge.evaluate_step(build_judge_payload("Edit app", [], {}, {"tool": "write_file"}))
+            self.assertEqual(fail_res["backend"], "codex_error")
+            self.assertFalse(fail_res["authoritative"])
+            cloud_mock.assert_not_called()
 
     def test_agy_stop_cli_invocation_and_no_fallback(self):
         import subprocess
@@ -2283,6 +2334,62 @@ class TestFailSafeSupervisor(unittest.TestCase):
             self.assertEqual(len(seen_urls), 2)
             self.assertTrue(all("127.0.0.1:8003/execute" in u for u in seen_urls))
 
+    def test_step_codex_failure_does_not_fallback_to_gemini_and_halts_on_second_failure(self):
+        from unittest.mock import patch
+        from lib.gate import handle_pre_tool_use
+        from lib.llm_judge import HybridLLMJudge
+        from lib.state import NvmeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "WORK_LOG.md").write_text("# Log\n", encoding="utf-8")
+            cfg = load_config(
+                cwd=repo,
+                env={
+                    "HOME": str(root),
+                    "JG_NVME_DIR": str(root / "nvme"),
+                    "JG_OPENWEBUI_ENV": str(root / "missing.env"),
+                    "JG_API_KEYS": "gemini_k1",
+                    "JG_CODEX_TERMINAL_KEY": "term_k1",
+                    "JG_CODEX_TERMINAL_URL": "http://127.0.0.1:8003",
+                    "JG_AUTO_COMMIT": "off",
+                },
+            )
+            store = NvmeStore(cfg.nvme_dir)
+            store.init_storage()
+            st = store.load_session("sup-step-codex")
+            st["clarified"] = True
+            store.save_session("sup-step-codex", st)
+            judge = HybridLLMJudge(cfg)
+            seen_urls: list[str] = []
+
+            def fail_codex_only(url: str, body: dict, headers: dict, timeout: float):
+                seen_urls.append(url)
+                return 500, {"error": "codex sandbox unavailable"}
+
+            with patch.object(judge, "_post_json", side_effect=fail_codex_only), patch.object(judge, "_call_cloud") as cloud_mock:
+                res = handle_pre_tool_use(
+                    {
+                        "conversationId": "sup-step-codex",
+                        "cwd": str(repo),
+                        "lastUserInput": "Write notes.md",
+                        "toolCall": {"name": "write_file", "args": {"Path": str(repo / "notes.md"), "Content": "# Hi\n"}},
+                    },
+                    cfg,
+                    store,
+                    judge,
+                )
+
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("[JudgeGuard HARD HALT]", res["reason"])
+            self.assertIn("codex:gpt-5.6-terra", res["reason"])
+            self.assertTrue(store.load_session("sup-step-codex")["workflow_locked"])
+            self.assertEqual(len(seen_urls), 2)
+            self.assertTrue(all("127.0.0.1:8003/execute" in u for u in seen_urls))
+            cloud_mock.assert_not_called()
+
     def test_stop_agy_failure_does_not_fallback_and_halts_on_second_failure(self):
         import subprocess
         from unittest.mock import patch
@@ -2354,13 +2461,14 @@ class TestFailSafeSupervisor(unittest.TestCase):
             store = NvmeStore(cfg_codex.nvme_dir)
             res_codex = handle_session_start({"conversationId": "b-codex", "cwd": str(root)}, cfg_codex, store, HybridLLMJudge(cfg_codex))
             banner_codex = res_codex["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("+codex:gpt-5.6-terra@8003", banner_codex)
+            self.assertIn("Judge=codex:gpt-5.6-terra@8003(no_fallback)+codex:gpt-5.6-terra@8003", banner_codex)
             self.assertNotIn("agy:", banner_codex)
+            self.assertNotIn("gemini-3.5-flash-lite", banner_codex)
 
-            cfg_agy = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_STOP_BACKEND": "agy"})
+            cfg_agy = load_config(cwd=root, env={"HOME": str(root), "JG_NVME_DIR": str(root / "nvme"), "JG_JUDGE_MODE": "cloud", "JG_STOP_BACKEND": "agy"})
             res_agy = handle_session_start({"conversationId": "b-agy", "cwd": str(root)}, cfg_agy, store, HybridLLMJudge(cfg_agy))
             banner_agy = res_agy["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("+agy:gemini-4-hydrogen-low", banner_agy)
+            self.assertIn("Judge=gemini-3.5-flash-lite(direct,no_fallback)+agy:gemini-4-hydrogen-low", banner_agy)
 
     def test_retry_limit_cannot_exceed_one(self):
         from lib.supervisor import consult_deterministic_watchdog

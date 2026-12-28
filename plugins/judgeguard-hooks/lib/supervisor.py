@@ -149,12 +149,17 @@ def supervise_judge_call(
         _clear_retry_counter_if_needed(store, conv_id)
         return first, False
 
+    step_label = (
+        f"codex:{judge.config.codex_model}"
+        if (judge.config.judge_mode or "codex").strip().lower() == "codex"
+        else judge.config.cloud_model
+    )
     stop_label = (
         f"codex:{judge.config.codex_model}"
         if (judge.config.stop_backend or "codex").strip().lower() == "codex"
         else f"agy:{judge.config.agy_model}"
     )
-    target_label = stop_label if method_name == "evaluate_stop" else judge.config.cloud_model
+    target_label = stop_label if method_name == "evaluate_stop" else step_label
     first_why = str(first.get("why") or f"{target_label} failed without output")
     sess = store.load_session(conv_id)
     retry_count = int(sess.get("gemini_retry_count") or 0)

@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 DEFAULT_NVME_DIR = Path("/mnt/nvme/workspaces/kizamladjanijebac/judgeguard")
 DEFAULT_OPENWEBUI_ENV = Path("/home/kizamladjanijebac/OPEN-WEB-UI-NEW/.env")
 DEFAULT_CLOUD_DIRECT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_JUDGE_MODE = "codex"
 DEFAULT_STOP_BACKEND = "codex"
 DEFAULT_AGY_BIN = "agy"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
@@ -20,6 +21,7 @@ DEFAULT_AGY_EFFORT = "low"
 DEFAULT_AGY_TIMEOUT = 60.0
 DEFAULT_CODEX_TERMINAL_URL = "http://127.0.0.1:8003"
 DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
+_ALLOWED_JUDGE_MODES = frozenset({"codex", "cloud", "local"})
 _ALLOWED_STOP_BACKENDS = frozenset({"agy", "codex"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ALLOWED_EXTERNAL_CLOUD_HOSTS = frozenset({"generativelanguage.googleapis.com"})
@@ -245,7 +247,7 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         "cloud_proxy_url": "",
         "cloud_direct_url": DEFAULT_CLOUD_DIRECT_URL,
         "cloud_model": "gemini-3.5-flash-lite",
-        "judge_mode": "cloud",
+        "judge_mode": DEFAULT_JUDGE_MODE,
         "offline_policy": "deny",
         "commit_mode": "stop",
         "auto_commit": "optin",
@@ -322,6 +324,8 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         codex_keys = parse_env_keys(owui_env_path, ("FKSAVA45_OPEN_TERMINAL_API_KEY", "OPEN_TERMINAL_API_KEY"))
         codex_key = codex_keys[0] if codex_keys else ""
 
+    raw_judge_mode = str(merged.get("judge_mode") or DEFAULT_JUDGE_MODE).strip().lower()
+    judge_mode = raw_judge_mode if raw_judge_mode in _ALLOWED_JUDGE_MODES else DEFAULT_JUDGE_MODE
     raw_stop_backend = str(merged.get("stop_backend") or DEFAULT_STOP_BACKEND).strip().lower()
     stop_backend = raw_stop_backend if raw_stop_backend in _ALLOWED_STOP_BACKENDS else DEFAULT_STOP_BACKEND
 
@@ -333,7 +337,7 @@ def load_config(cwd: str | Path | None = None, env: Mapping[str, str] | None = N
         cloud_direct_url=_sanitize_url(merged["cloud_direct_url"]),
         cloud_model=str(merged["cloud_model"]),
         api_keys=tuple(_dedupe_preserve(key_pool)),
-        judge_mode=str(merged["judge_mode"]).lower(),
+        judge_mode=judge_mode,
         offline_policy=str(merged["offline_policy"]).lower(),
         commit_mode=str(merged["commit_mode"]).lower(),
         auto_commit=str(merged["auto_commit"]).lower(),

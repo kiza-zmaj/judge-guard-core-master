@@ -1,4 +1,4 @@
-"""Direct Google Gemini PreToolUse judge and isolated AGY CLI (or optional Codex CLI) Stop judge."""
+"""Isolated Codex CLI (:8003) judge for PreToolUse and Stop (optional Gemini/AGY via explicit config)."""
 
 from __future__ import annotations
 
@@ -222,7 +222,7 @@ def build_judge_payload(
 
 
 class HybridLLMJudge:
-    """Evaluates PreToolUse via direct Gemini and Stop via isolated AGY CLI (or optional Codex CLI)."""
+    """Evaluates PreToolUse and Stop via isolated Codex CLI (:8003) by default, with optional Gemini/AGY overrides."""
 
     def __init__(self, config: JudgeConfig) -> None:
         self.config = config
@@ -383,14 +383,17 @@ class HybridLLMJudge:
         return False
 
     def evaluate_step(self, context_payload: dict[str, Any]) -> dict[str, Any]:
-        """Evaluate PreToolUse Reality/Sense/Workflow alignment via direct Gemini (0 local models)."""
-        if self.config.judge_mode == "local":
+        """Evaluate PreToolUse Reality/Sense/Workflow alignment (default Codex :8003, optional direct Gemini)."""
+        mode = (self.config.judge_mode or "codex").strip().lower()
+        if mode == "local":
             return {
                 "ok": False,
-                "why": "Local models disabled; use direct cloud judge",
+                "why": "Local models disabled; use codex or cloud judge",
                 "backend": "cloud_error",
                 "authoritative": False,
             }
+        if mode == "codex":
+            return self.evaluate_step_codex(context_payload)
 
         c_valid, c_ok, c_why = self._call_cloud(SYSTEM_PROMPT_STEP, context_payload)
         if c_valid:
@@ -404,8 +407,8 @@ class HybridLLMJudge:
             }
         return self._offline_fallback(c_why)
 
-    def evaluate_stop_codex(self, context_payload: dict[str, Any]) -> dict[str, Any]:
-        """Evaluate Stop turn coherence inside isolated Codex CLI sandbox (:8003), zero Gemini fallback."""
+    def _run_codex_judge(self, system_prompt: str, context_payload: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate a JudgeGuard prompt inside isolated Codex CLI sandbox (:8003), zero Gemini fallback."""
         base_url = (self.config.codex_terminal_url or "").rstrip("/")
         if not is_loopback_url(base_url):
             return {
@@ -423,7 +426,7 @@ class HybridLLMJudge:
             }
 
         full_prompt = (
-            f"{SYSTEM_PROMPT_STOP}\n\n"
+            f"{system_prompt}\n\n"
             "AUDIT_PAYLOAD_JSON:\n"
             f"{json.dumps(context_payload, ensure_ascii=False, separators=(',', ':'))}"
         )
@@ -522,6 +525,14 @@ class HybridLLMJudge:
                 "authoritative": False,
             }
         return {"ok": ok_flag, "why": why, "backend": "codex", "authoritative": True}
+
+    def evaluate_step_codex(self, context_payload: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate PreToolUse alignment inside isolated Codex CLI sandbox (:8003), zero Gemini fallback."""
+        return self._run_codex_judge(SYSTEM_PROMPT_STEP, context_payload)
+
+    def evaluate_stop_codex(self, context_payload: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate Stop turn coherence inside isolated Codex CLI sandbox (:8003), zero Gemini fallback."""
+        return self._run_codex_judge(SYSTEM_PROMPT_STOP, context_payload)
 
     def evaluate_stop_agy(self, context_payload: dict[str, Any]) -> dict[str, Any]:
         """Evaluate Stop turn coherence via isolated AGY CLI print mode, zero cross-provider fallback."""
